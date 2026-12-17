@@ -1,0 +1,141 @@
+// The page: which screen is open (in the address, so Back works), drawing it, and passing on clicks and typing.
+
+import morphdom from './morphdom.js'
+import { onChange, vm } from './state.js'
+import { clearEffects, clearHandlers, handler, runEffects } from './ui.js'
+import { esc, screen, title } from './views.js'
+
+/** The screen in the address: #dota, #friends/1,2, #match/123, #hero/5 … or the list of games. */
+function parse(hash) {
+  const [name, arg] = hash.replace(/^#\/?/, '').split('/')
+  switch (name) {
+    case 'dota': case 'setup': case 'settings': case 'fortnite': case 'combo': case 'compare': case 'draft':
+      return { name }
+    case 'friends': {
+      const ids = (arg ?? '').split(',').map(Number).filter(n => n > 0)
+      if (ids.length) return { name, ids }
+      break
+    }
+    case 'match':
+    case 'hero':
+      if (+arg > 0) return { name, id: +arg }
+  }
+  return { name: 'games' }
+}
+
+let route = parse(location.hash)
+const scrolls = new Map()
+const depth = () => history.state?.d ?? 0
+
+function go(path) {
+  scrolls.set(depth(), scrollY)
+  history.pushState({ d: depth() + 1 }, '', `#${path}`)
+  route = parse(location.hash)
+  clearEffects()
+  render()
+  scrollTo(0, 0)
+}
+
+function back() {
+  if (vm.picking) {
+    vm.picking = false
+    vm.picked = []
+    render()
+  } else if (depth() > 0) {
+    history.back()
+  } else {
+    history.replaceState({ d: 0 }, '', location.pathname + location.search)
+    route = parse('')
+    clearEffects()
+    render()
+  }
+}
+
+vm.nav = {
+  open: go,
+  /** Shows `path` with only the list of games under it. */
+  reset(path) {
+    history.replaceState({ d: 0 }, '', location.pathname + location.search)
+    go(path)
+  },
+}
+
+addEventListener('popstate', () => {
+  route = parse(location.hash)
+  vm.picking = false
+  vm.picked = []
+  clearEffects()
+  render()
+  const y = scrolls.get(depth())
+  requestAnimationFrame(() => scrollTo(0, y ?? 0))
+})
+
+let queued = false
+
+function render() {
+  if (queued) return
+  queued = true
+  requestAnimationFrame(draw)
+}
+
+vm.redraw = render
+onChange(render)
+
+const root = document.getElementById('app')
+
+function draw() {
+  queued = false
+  clearHandlers()
+  const deep = route.name !== 'games' || vm.picking
+  const gear = ['games', 'dota', 'fortnite'].includes(route.name)
+  const name = title(route)
+  document.title = route.name === 'games' ? 'My Games Stats' : `${name} · My Games Stats`
+  const html = `<div id="app">
+    <header class="bar">
+      ${deep ? '<button class="icon back" data-back aria-label="Back">‹</button>' : '<span class="w8"></span>'}
+      <h1 class="title">${esc(name)}</h1>
+      ${gear ? '<button class="icon" data-gear aria-label="Settings">⚙</button>' : ''}
+    </header>
+    <main>${screen(route)}</main>
+  </div>`
+  morphdom(root, html, {
+    // A field being typed in keeps what's typed, even when its value on the page lags a keystroke behind.
+    onBeforeElUpdated(from, to) {
+      if (from === document.activeElement && from.tagName === 'INPUT') to.value = from.value
+      return !from.isEqualNode(to)
+    },
+  })
+  if (vm.loaded) runEffects()
+}
+
+root.addEventListener('click', e => {
+  if (e.target.closest('[data-back]')) return back()
+  if (e.target.closest('[data-gear]')) return go('settings')
+  const el = e.target.closest('[data-on]')
+  if (!el || el.disabled) return
+  handler(+el.dataset.on)?.()
+  render()
+})
+
+root.addEventListener('keydown', e => {
+  if (e.key !== 'Enter' && e.key !== ' ') return
+  const el = e.target.closest('[role=button][data-on]')
+  if (!el) return
+  e.preventDefault()
+  handler(+el.dataset.on)?.()
+  render()
+})
+
+root.addEventListener('input', e => {
+  const el = e.target.closest('[data-in]')
+  if (!el) return
+  handler(+el.dataset.in)?.(el.value)
+  render()
+})
+
+// A page opened straight on a screen goes back to the list of games.
+if (history.state?.d == null) history.replaceState({ d: 0 }, '', location.href)
+if (route.name === 'games' && vm.me != null && vm.openOnDota) go('dota')
+
+render()
+vm.start().catch(e => console.error(e))
