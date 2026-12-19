@@ -172,6 +172,11 @@ export function parseMatch(o) {
     players,
     goldAdv: o.radiant_gold_adv ?? [],
     xpAdv: o.radiant_xp_adv ?? [],
+    // Analysed by OpenDota (it has the replay's logs), and where Valve keeps the replay itself.
+    parsed: o.version != null,
+    replayUrl: text(o.replay_url),
+    // The whole page as OpenDota sent it, for playing the game back.
+    raw: o,
   }
 }
 

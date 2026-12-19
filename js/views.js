@@ -1,6 +1,7 @@
 // Every screen, as HTML: a port of the Android app's Compose screens.
 
 import { analyse, joinAnd, who } from './analysis.js'
+import { frameAt, playback } from './replay.js'
 import { FN_ACCOUNT_TYPES, FN_INPUTS, FN_KEY_URL } from './api.js'
 import { heroThreats, recommendItems, THREATS, trackable, turnsInvisible } from './items.js'
 import * as M from './model.js'
@@ -125,7 +126,7 @@ export function screen(route) {
     case 'setup': return setupScreen()
     case 'dota': return vm.me == null ? setupScreen() : homeScreen()
     case 'friends': return friendsScreen(route.ids)
-    case 'match': return matchScreen(route.id)
+    case 'match': return matchScreen(route.id, route.tab)
     case 'hero': return heroScreen(route.id)
     case 'combo': return comboSearchScreen()
     case 'compare': return compareScreen()
@@ -689,9 +690,9 @@ const capital = t => t.charAt(0).toUpperCase() + t.slice(1)
 /** A grade as a small coloured badge: S and A green to blue, B yellow, C orange, D red. */
 const gradeBadge = (g, big = false) => `<span class="grade g${g}${big ? ' big' : ''}">${g}</span>`
 
-function matchScreen(id) {
+function matchScreen(id, tab = 0) {
   effect(`match:${id}`, () => vm.openMatch(id))
-  const s = st(`match:${id}`, { opened: null, benched: null, graph: 0, tab: 0 })
+  const s = st(`match:${id}`, { opened: null, benched: null, graph: 0, tab, t: 0, speed: 30, playing: false, timer: null })
   const m = vm.match?.id === id ? vm.match : null
   if (!m) return `<div class="stack">${muted(vm.matchError ?? 'Loading the game…')}</div>`
   const a = analyse(m, { name: playerName, heroName, me: vm.me })
@@ -705,8 +706,10 @@ function matchScreen(id) {
     `<div class="sb-mid"><div class="sb-score mono"><span class="r">${m.radiantScore}</span><span class="dash">–</span><span class="d">${m.direScore}</span></div><div class="muted fg12">${length}</div></div>` +
     `<div class="sb-side dire${m.radiantWin ? '' : ' win'}"><span class="sb-name">Dire</span>${m.radiantWin ? '' : '<span class="sb-won">WON</span>'}</div></div>`
   out += muted([modeName(m.mode, m.lobby), agoText(m.start + m.duration), mine ? (radiant(mine) === m.radiantWin ? 'You won' : 'You lost') : null, `Match ${m.id}`].filter(Boolean).join(' · '), 12, 'tc')
-  out += tabs(['Scoreboard', 'Analysis'], s.tab, i => { s.tab = i })
+  out += tabs(['Scoreboard', 'Analysis', 'Highlights', 'Replay'], s.tab, i => { s.tab = i })
   if (s.tab === 1) return `<div class="stack gap10">${out}${analysisView(m, a, s)}</div>`
+  if (s.tab === 2) return `<div class="stack gap10">${out}${highlightsView(m, s)}</div>`
+  if (s.tab === 3) return `<div class="stack gap10">${out}${replayView(m, s)}</div>`
 
   if (a) {
     // The verdict: the best player, the roughest game, and you.
@@ -741,7 +744,145 @@ function matchScreen(id) {
     out += `<div class="team ${team.toLowerCase()}">${rows}</div>`
   }
   out += extLink('Open the full game on OpenDota', `https://www.opendota.com/matches/${m.id}`)
+  out += replayFile(m)
   return `<div class="stack gap10">${out}</div>`
+}
+
+// ----- one game: highlights and the replay -----
+
+/** The game worked out for playing back, kept with it; null until it's analysed and the heroes are known. */
+function playbackOf(m) {
+  if (!m.parsed || vm.heroes.size === 0) return null
+  if (m.pb?.heroes !== vm.heroes || m.pb?.items !== vm.itemsByKey) {
+    m.pb = playback(m.raw, { heroKey: id => vm.heroes.get(id)?.key ?? '', heroName, itemCost: k => vm.itemsByKey.get(k)?.cost ?? 0 })
+    m.pb.heroes = vm.heroes
+    m.pb.items = vm.itemsByKey
+  }
+  return m.pb
+}
+
+/** Where to get the replay itself: only Dota 2 on a computer plays it. */
+function replayFile(m) {
+  const how = `To watch it as it was played, open Dota 2 on a computer, go to Watch › Replays and search for match ${m.id}, or download the file and put it in Dota 2's replays folder.`
+  return '<div class="col gap4">' + (m.replayUrl ? extLink('Download the replay file', m.replayUrl) : '') + muted(how, 12) + '</div>'
+}
+
+/** Why there's nothing to play back yet, with the button to ask OpenDota for its analysis. */
+function notParsed(m) {
+  const req = vm.parseRequested.get(m.id)
+  let out = muted("OpenDota hasn't analysed this game, so there are no highlights or replay to play back yet: they come from its analysis of the replay.")
+  if (req === true) out += muted('Analysis requested. It usually takes a few minutes, if the replay is still available.') + link('Check again', () => vm.reloadMatch(m.id))
+  else if (req === false) out += muted("OpenDota didn't accept the request. Try again later.")
+  else out += button('Request analysis', () => vm.requestParse(m.id))
+  return card(out, 'col gap8')
+}
+
+const sideColor = side => (side === 'Radiant' ? 'var(--radiant)' : side === 'Dire' ? 'var(--dire)' : C.muted)
+
+/** The moments that decided the game, in order; each opens the replay a little before it. */
+function highlightsView(m, s) {
+  if (!m.parsed) return notParsed(m)
+  const pb = playbackOf(m)
+  if (!pb) return muted('Loading heroes…')
+  if (pb.highlights.length === 0) return muted('Nothing stood out in this game.')
+  const rows = pb.highlights.map(h => {
+    const p = h.slot != null ? pb.players.find(x => x.player_slot === h.slot) : null
+    return card(`<div class="row gap10"><span class="mono fg13 w40">${M.clock(h.time)}</span><span class="dot" style="background:${sideColor(h.side)}"></span>` +
+      `${p ? heroImg(p.hero_id, 40) : ''}<div class="grow fg14${h.big ? ' strong' : ''}">${esc(h.text)}</div><span class="more">▶</span></div>`, '', () => {
+      s.tab = 3
+      s.t = Math.max(0, h.time - 10)
+      s.playing = true
+      startPlaying(m, s)
+    })
+  })
+  return list(rows) + muted('Tap a moment to watch it in the replay, from 10 seconds before.', 12) + replayFile(m)
+}
+
+/** Moves the replay on while it plays, four times a second, and stops when the game, the tab or the page is left. */
+function startPlaying(m, s) {
+  if (s.timer) return
+  s.timer = setInterval(() => {
+    const pb = m.pb
+    if (!s.playing || s.tab !== 3 || !pb || !location.hash.startsWith(`#match/${m.id}`) || vm.match?.id !== m.id) {
+      clearInterval(s.timer)
+      s.timer = null
+      s.playing = false
+      vm.redraw?.()
+      return
+    }
+    s.t = Math.min(pb.duration, s.t + s.speed / 4)
+    if (s.t >= pb.duration) s.playing = false
+    vm.redraw?.()
+  }, 250)
+}
+
+/** OpenDota's map grid (64 to 192, y up) on the map's picture, 300 across. */
+const mx = x => (((x - 64) * 300) / 128).toFixed(1)
+const my = y => (((192 - y) * 300) / 128).toFixed(1)
+const pts = list => list.map(([x, y]) => `${mx(x)},${my(y)}`).join(' ')
+
+/** The map at a moment: lanes and river, buildings standing (faded once fallen), wards up and where fights' heroes died. */
+function replayMap(f) {
+  const lane = p => `<polyline points="${pts(p)}" fill="none" stroke="rgba(192,202,245,0.13)" stroke-width="7" stroke-linejoin="round"/>`
+  let svg = `<rect width="300" height="300" rx="12" fill="#20253a"/>` +
+    `<polyline points="${pts([[64, 166], [128, 128], [192, 90]])}" fill="none" stroke="rgba(122,162,247,0.22)" stroke-width="16"/>` +
+    lane([[84, 84], [78, 176], [172, 178]]) + lane([[172, 172], [178, 80], [84, 78]]) + lane([[86, 86], [170, 170]]) +
+    `<circle cx="${mx(81)}" cy="${my(81)}" r="30" fill="var(--radiant)" fill-opacity="0.10"/><circle cx="${mx(175)}" cy="${my(175)}" r="30" fill="var(--dire)" fill-opacity="0.10"/>`
+  for (const b of f.buildings) {
+    const c = sideColor(b.team)
+    const [x, y] = [mx(b.at[0]), my(b.at[1])]
+    const style = b.up ? `fill="${c}"` : `fill="none" stroke="${c}" stroke-opacity="0.35"`
+    if (b.kind === 'ancient') svg += `<circle cx="${x}" cy="${y}" r="7" ${style}/>`
+    else if (b.kind === 'rax') svg += `<rect x="${x - 2.5}" y="${y - 4}" width="5" height="8" rx="1" ${style}/>`
+    else svg += `<rect x="${x - 3.5}" y="${y - 3.5}" width="7" height="7" rx="1.5" ${style}/>`
+  }
+  for (const w of f.wards) {
+    svg += `<circle cx="${mx(w.x)}" cy="${my(w.y)}" r="4" fill="${w.kind === 'obs' ? C.yellow : C.accent}" stroke="${sideColor(w.side)}" stroke-width="1.5"/>`
+  }
+  for (const d of f.deathSpots) {
+    const [x, y] = [+mx(d.x), +my(d.y)]
+    svg += `<path d="M${x - 4} ${y - 4}L${x + 4} ${y + 4}M${x + 4} ${y - 4}L${x - 4} ${y + 4}" stroke="${sideColor(d.side)}" stroke-width="2.5" stroke-linecap="round"/>`
+  }
+  return `<svg class="rmap" viewBox="0 0 300 300" role="img" aria-label="The map at this moment">${svg}</svg>`
+}
+
+/**
+ * The game played back: a clock to play, pause or drag, the score and gold lead, the map, every hero alive or
+ * waiting to respawn with kills, deaths, net worth, last hits and big items, and the latest events.
+ */
+function replayView(m, s) {
+  if (!m.parsed) return notParsed(m)
+  const pb = playbackOf(m)
+  if (!pb) return muted('Loading heroes…')
+  const f = frameAt(pb, s.t)
+  const lead = f.lead == null ? '' : f.lead === 0 ? 'even' : `${f.lead > 0 ? 'Radiant' : 'Dire'} +${short(Math.abs(f.lead))} gold`
+  let out = card(
+    `<div class="row gap10"><span class="mono bold fg20" style="color:var(--radiant)">${f.radiant}</span><span class="mono bold fg20">${M.clock(Math.floor(s.t))}</span>` +
+    `<span class="mono bold fg20" style="color:var(--dire)">${f.dire}</span><span class="grow"></span>${muted(lead, 12)}</div>` +
+    `<input type="range" min="0" max="${pb.duration}" step="1" value="${Math.floor(s.t)}" aria-label="Time in the game" data-in="${on(v => { s.t = +v })}">` +
+    `<div class="row gap6">${button(s.playing ? '❚❚ Pause' : '▶ Play', () => {
+      if (s.t >= pb.duration) s.t = 0
+      s.playing = !s.playing
+      if (s.playing) startPlaying(m, s)
+    })}<span class="grow"></span>${[10, 30, 60].map(x => chip(`${x}×`, s.speed === x, () => { s.speed = x })).join('')}</div>`,
+    'col gap8 replay-bar')
+  out += replayMap(f)
+  out += muted("Towers, barracks and Ancients (faded once destroyed), wards up (yellow observer, blue sentry, ringed in their side's colour) and ✕ where heroes died in fights. OpenDota doesn't record where heroes walked, so heroes aren't on the map.", 11)
+  for (const side of ['Radiant', 'Dire']) {
+    const rows = f.players.filter(p => (side === 'Radiant') === (p.slot < 128)).map(p => {
+      const status = p.dead ? `<span class="fg12" style="color:${C.red}">${p.respawn != null ? `dead · back in ${p.respawn}s` : 'dead'}</span>` : ''
+      return `<div class="row gap8 prow"><span class="${p.dead ? 'dead' : ''}">${heroImg(p.hero, 48)}</span><div class="grow col gap2">` +
+        `<div class="row gap6"><span class="strong ellipsis fg13">${esc(heroName(p.hero))}</span>${status}</div>` +
+        `<div class="row gap3">${p.items.map(b => itemIcon(vm.itemsByKey.get(b.key)?.id ?? 0, 24)).join('')}</div></div>` +
+        `<div class="pfigs"><span class="mono bold">${p.kills}/${p.deaths}</span><span class="muted fg11">${p.netWorth != null ? `${short(p.netWorth)} NW` : ''}${p.lastHits != null ? ` · ${p.lastHits} LH` : ''}</span></div></div>`
+    }).join('')
+    out += `<div class="team ${side.toLowerCase()}"><div class="team-head ${side.toLowerCase()}"><span class="strong">${side}</span><span class="grow"></span><span class="muted fg12">K/D · net worth · last hits</span></div>${rows}</div>`
+  }
+  out += label('Latest', 'pt6')
+  out += f.feed.length === 0 ? muted('Nothing has happened yet.') : list(f.feed.map(e =>
+    `<div class="row gap8"><span class="mono muted fg12 w40">${M.clock(e.time)}</span><span class="dot" style="background:${sideColor(e.side)}"></span><span class="fg13 grow">${esc(e.text)}</span></div>`))
+  out += muted("Items shown are the big ones (1000 gold or more) bought so far, latest last, as the purchase log tells; what's sold or used up isn't known. Assists over time aren't in OpenDota's data.", 11)
+  return out + replayFile(m)
 }
 
 /** One player on the scoreboard: hero, name, rank in the analysis, K/D/A, farm, then items and what opens under them. */

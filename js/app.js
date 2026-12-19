@@ -5,9 +5,9 @@ import { onChange, vm } from './state.js'
 import { clearEffects, clearHandlers, handler, runEffects } from './ui.js'
 import { esc, screen, title } from './views.js'
 
-/** The screen in the address: #dota, #friends/1,2, #match/123, #hero/5 … or the list of games. */
+/** The screen in the address: #dota, #friends/1,2, #match/123 (#match/123/replay), #hero/5 … or the list of games. */
 function parse(hash) {
-  const [name, arg] = hash.replace(/^#\/?/, '').split('/')
+  const [name, arg, part] = hash.replace(/^#\/?/, '').split('/')
   switch (name) {
     case 'dota': case 'setup': case 'settings': case 'fortnite': case 'combo': case 'compare': case 'draft': case 'items':
       return { name }
@@ -17,6 +17,8 @@ function parse(hash) {
       break
     }
     case 'match':
+      if (+arg > 0) return { name, id: +arg, tab: { highlights: 2, replay: 3 }[part] ?? 0 }
+      break
     case 'hero':
       if (+arg > 0) return { name, id: +arg }
   }
