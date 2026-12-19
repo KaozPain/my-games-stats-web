@@ -152,6 +152,11 @@ export const vm = {
 
   get stored() { return this.records.size },
 
+  /** Your analysed games (those with a lane), and how many of them have every player's position fetched. */
+  get positionsTotal() { let n = 0; for (const r of this.records.values()) if (r.lane != null) n++; return n },
+  get positionsDone() { let n = 0; for (const r of this.records.values()) if (r.lane != null && r.checked) n++; return n },
+  fetchingPositions: false,
+
   // ----- starting -----
 
   async start() {
@@ -328,6 +333,7 @@ export const vm = {
       this.syncedAt = (await db.meta(`synced:${id}`)) ?? 0
       this.rebuild()
       bg(this.backfillFriends(id))
+      bg(this.syncPositions(id))
     } catch (e) {
       if (this.me === id) this.syncError = `Couldn't sync: ${api.message(e)}`
     } finally {
@@ -405,6 +411,69 @@ export const vm = {
     }
     await db.putMatches(put)
     await db.setMeta(`rolesAt:${me}`, now())
+  },
+
+  /**
+   * Every player's position in each of your analysed games, from the game's own page on OpenDota: its estimate weighs
+   * the whole team, so a lane swap or a support in mid comes out right where the lane alone doesn't. One request a
+   * game (about 50 KB), each game once, newest first, one every 1.5 seconds so the rest of the page has room under
+   * OpenDota's 60 a minute, and waiting while friends' K/D/A is fetched. On mobile data (where the browser says so)
+   * only the last week's games; the rest wait for Wi-Fi. Stops at the first failure and goes on at the next sync.
+   */
+  async syncPositions(me) {
+    if (this.fetchingPositions) return
+    this.fetchingPositions = true
+    let done = 0
+    try {
+      for (;;) {
+        const since = metered() ? now() - 7 * 86400 : 0
+        const todo = [...this.records.values()].filter(r => r.lane != null && !r.checked && (r.start ?? 0) >= since)
+          .sort((a, b) => (b.start ?? 0) - (a.start ?? 0))
+        if (todo.length === 0) break
+        for (const r of todo.slice(0, 50)) {
+          while (this.updating || this.comparing) await api.sleep(2000)
+          if (this.me !== me) return
+          let o
+          try {
+            o = await api.get(`matches/${r.id}`)
+          } catch (e) {
+            // A game OpenDota no longer has: nothing to fetch, so it's done.
+            if (!(e.status && e.status !== 429 && e.status < 500)) throw e
+            o = { match_id: r.id, version: 0, players: [] }
+          }
+          if (this.me !== me) return
+          await this.storePositions(o, true)
+          done++
+          // Every 100 games, the roles shown so far change to the fetched ones.
+          if (done % 100 === 0) this.rebuild()
+          changed()
+          await api.sleep(1500)
+        }
+      }
+    } finally {
+      this.fetchingPositions = false
+      if (done > 0 && this.me === me) this.rebuild()
+    }
+  },
+
+  /**
+   * Every player's position in a stored game, from its page on OpenDota (/matches/ID): OpenDota's estimate, or for a
+   * player without one, their lane. With `check`, the game is marked as done, so it isn't fetched for this again.
+   * False when it isn't one of your stored games.
+   */
+  async storePositions(o, check) {
+    const r = this.records.get(o.match_id)
+    if (!r) return false
+    for (const p of o.players ?? []) {
+      const pos = M.matchPosition(p, o.duration)
+      if (pos == null) continue
+      let seat = r.players.find(x => x.slot === p.player_slot)
+      if (!seat) r.players.push(seat = { slot: p.player_slot, account: p.account_id ?? null, hero: p.hero_id ?? null })
+      seat.pos = pos
+    }
+    if (check) r.checked = true
+    await db.putMatches([r])
+    return true
   },
 
   async loadHeroes() {
@@ -1035,7 +1104,10 @@ export const vm = {
     this.matchError = null
     changed()
     try {
-      this.match = api.parseMatch(await api.get(`matches/${id}`))
+      const o = await api.get(`matches/${id}`)
+      // The page has every player's position: kept for your stored games, so they needn't be fetched again.
+      try { if (await this.storePositions(o, o.version != null)) this.rebuild() } catch {}
+      this.match = api.parseMatch(o)
     } catch (e) {
       this.matchError = `Couldn't load this game: ${api.message(e)}`
     }
@@ -1051,6 +1123,9 @@ export const vm = {
 
 /** A Fortnite friend's stats' key for a time window; names match whatever their case. */
 export const fnKey = (f, window) => `${f.type}:${f.name.toLowerCase()}:${window}`
+
+/** True on mobile data, or when the browser asks to save data, as far as it says (only some browsers do). */
+const metered = () => navigator.connection?.type === 'cellular' || !!navigator.connection?.saveData
 
 /** Your lane, last hits and roaming in a game, for working out your role; OpenDota knows them only once it's analysed it. */
 function setRole(r, m) {

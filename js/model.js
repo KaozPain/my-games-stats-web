@@ -238,7 +238,10 @@ export function inPeriod(games, p) {
 
 // ----- seats and games -----
 
-/** One player's place in a stored game: slot (0–4 Radiant, 128–132 Dire), hero, and K/D/A where known. */
+/**
+ * One player's place in a stored game: slot (0–4 Radiant, 128–132 Dire), hero, K/D/A where known, and position, 1
+ * (carry) to 5 (hard support), once the game's positions are fetched (yours from your lane until then).
+ */
 export const radiant = seat => seat.slot < 128
 
 export const kda = s => (s.kills == null || s.deaths == null || s.assists == null ? null : `${s.kills}/${s.deaths}/${s.assists}`)
@@ -263,6 +266,8 @@ export function buildGames(records, me) {
     const mine = r.players.find(p => p.account === me)
     if (!mine) continue
     const seat = toSeat(mine)
+    // Until the game's positions are fetched, yours goes by your lane, last hits and roaming.
+    seat.pos ??= position(r.lane, r.lastHits, r.duration ?? 0, r.roaming)
     const others = new Map()
     const enemies = []
     const allies = []
@@ -275,13 +280,13 @@ export function buildGames(records, me) {
     out.push({
       id: r.id, start: r.start ?? 0, duration: r.duration ?? 0, mode: r.mode ?? 0, lobby: r.lobby ?? 0,
       radiantWin: r.radiantWin, me: seat, others, enemies, allies,
-      pos: position(r.lane, r.lastHits, r.duration ?? 0, r.roaming),
+      pos: seat.pos,
     })
   }
   return out.sort((a, b) => b.start - a.start || b.id - a.id)
 }
 
-const toSeat = p => ({ slot: p.slot, hero: p.hero ?? 0, kills: p.kills ?? null, deaths: p.deaths ?? null, assists: p.assists ?? null })
+const toSeat = p => ({ slot: p.slot, hero: p.hero ?? 0, kills: p.kills ?? null, deaths: p.deaths ?? null, assists: p.assists ?? null, pos: p.pos ?? null })
 
 /** Each player's games on your team from `from` until `to`, with your wins and the last start time. */
 export function teamCounts(games, from, to = Infinity) {
@@ -314,6 +319,25 @@ export class Shared {
     if (side === 'TOGETHER') return this.together
     if (side === 'AGAINST') return this.games.filter(g => !ally(g, focus))
     return this.games
+  }
+
+  /** `focus`'s position in a game, and whether the game went their way. */
+  posOf(g, focus) { return g.others.get(focus)?.pos ?? null }
+  wonBy(g, focus) { return ally(g, focus) ? won(g) : !won(g) }
+
+  /** Your record together in each pair of positions, yours and `focus`'s, most played first, labelled with `name`. */
+  rolePairs(focus, name) {
+    const groups = new Map()
+    for (const g of this.together) {
+      const theirs = this.posOf(g, focus)
+      if (g.pos == null || theirs == null) continue
+      const k = `You ${posName(g.pos).toLowerCase()} · ${name} ${posName(theirs).toLowerCase()}`
+      const c = groups.get(k) ?? { label: k, games: 0, win: 0 }
+      c.games++
+      if (won(g)) c.win++
+      groups.set(k, c)
+    }
+    return [...groups.values()].sort((a, b) => b.games - a.games)
   }
 
   /** The heroes `focus` picked in these games, and how they did on each. */
@@ -430,10 +454,11 @@ export const POSITIONS = { 1: 'Carry', 2: 'Mid', 3: 'Offlane', 4: 'Support', 5: 
 export const posName = pos => POSITIONS[pos] ?? 'Unknown role'
 
 /**
- * Your position in a game, from OpenDota's lane (1 safe, 2 mid, 3 off, 4 jungle), your last hits and whether you
- * roamed. Mid is position 2; in the safe lane, whoever farms (3 last hits a minute or more) is the carry and whoever
- * doesn't the hard support; in the off lane, the offlaner and the soft support. Roaming, or the jungle without
- * farming, is soft support. Null when OpenDota hasn't analysed the game.
+ * A player's position in a game from their lane alone, for when OpenDota has no estimate: from its lane (1 safe, 2
+ * mid, 3 off, 4 jungle), their last hits and whether they roamed. Mid is position 2; in the safe lane, whoever farms
+ * (3 last hits a minute or more) is the carry and whoever doesn't the hard support; in the off lane, the offlaner and
+ * the soft support. Roaming, or the jungle without farming, is soft support. Lane swaps and a support in mid come out
+ * wrong, so `matchPosition` is used where it can be. Null when OpenDota hasn't analysed the game.
  */
 export function position(lane, lastHits, duration, roaming) {
   if (lane == null || lane < 1 || lane > 4) return null
@@ -445,9 +470,19 @@ export function position(lane, lastHits, duration, roaming) {
   return farmed ? 1 : 4
 }
 
-/** Your record in each position, carry to hard support, for the games whose role is known. */
-export const roleCounts = games =>
-  Object.entries(POSITIONS).map(([p, label]) => count(label, games.filter(g => g.pos === +p))).filter(c => c.games > 0)
+/**
+ * A player's position in a game's page on OpenDota (one of /matches/ID's players): OpenDota's estimate, which weighs
+ * the whole team's lanes and farm, so a lane swap or a support in mid comes out right; without one, their lane.
+ */
+export const matchPosition = (p, duration) =>
+  (p.position_est >= 1 && p.position_est <= 5 ? p.position_est : position(p.lane_role ?? null, p.last_hits ?? null, duration ?? 0, !!p.is_roaming))
+
+/**
+ * The record in each position, carry to hard support, for the games whose role is known: yours, or with `pos` and
+ * `win`, someone else's.
+ */
+export const roleCounts = (games, pos = g => g.pos, win = won) =>
+  Object.entries(POSITIONS).map(([p, label]) => { const list = games.filter(g => pos(g) === +p); return { label, games: list.length, win: list.filter(win).length } }).filter(c => c.games > 0)
 
 /** Average kills, deaths and assists over the seats whose K/D/A is known, and how many seats that was. */
 export function avgKda(seats) {

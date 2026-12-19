@@ -434,7 +434,7 @@ function roleCards(games) {
   const roles = M.roleCounts(games)
   if (roles.length === 0) return roleList(games)
   return grid3(roles.map(c => statCard(c.label, `${pct(c.win, c.games)}%`, `${c.win}W ${c.games - c.win}L · ${c.games} games`, rateColor(c.win, c.games)))) +
-    muted(`From the ${roles.reduce((t, c) => t + c.games, 0)} of ${games.length} games OpenDota has analysed: the role comes from your lane, your last hits and whether you roamed.`, 12)
+    roleNote(roles.reduce((t, c) => t + c.games, 0), games.length)
 }
 
 /**
@@ -449,12 +449,33 @@ function patchList(games, heading) {
     (patches.length > 4 ? link(s.all ? 'Show fewer' : `All ${patches.length} patches`, () => { s.all = !s.all }) : '') + '</div>'
 }
 
-/** Your record as carry, mid, offlane, support and hard support, with how many games that's from. */
-function roleList(games) {
-  const roles = M.roleCounts(games)
-  if (roles.length === 0) return muted("Roles are known only for games OpenDota has analysed, and none of these are yet. Open a game and tap Request analysis to add it.")
-  return list(roles.map(countRow)) +
-    muted(`From the ${roles.reduce((t, c) => t + c.games, 0)} of ${games.length} games OpenDota has analysed: the role comes from your lane, your last hits and whether you roamed.`, 12)
+/**
+ * A record as carry, mid, offlane, support and hard support, with how many games that's from: yours, or with `who`,
+ * `pos` and `win`, a friend's.
+ */
+function roleList(games, who = null, pos = undefined, win = undefined) {
+  const roles = M.roleCounts(games, pos, win)
+  if (roles.length === 0) {
+    return who == null
+      ? muted("Roles are known only for games OpenDota has analysed, and none of these are yet. Open a game and tap Request analysis to add it.") + positionProgress()
+      : muted(`No position known for ${who} in these games yet.`)
+  }
+  return list(roles.map(countRow)) + roleNote(roles.reduce((t, c) => t + c.games, 0), games.length, who)
+}
+
+/** Where the roles come from, under a list of them: `known` of `total` games, yours or (with `who`) a friend's. */
+function roleNote(known, total, who = null) {
+  const pending = vm.positionsDone < vm.positionsTotal
+  return muted(`From the ${known} of ${total} games with a known position: OpenDota's estimate, from the lanes and farm of the whole team, so a lane swap or a support in mid counts right` +
+    (who == null && pending ? ". Games whose positions aren't fetched yet go by your lane and last hits alone." : '.'), 12) +
+    (who == null ? positionProgress() : '')
+}
+
+/** How far fetching every player's position in your analysed games has got, while it isn't done. */
+function positionProgress() {
+  if (vm.positionsDone >= vm.positionsTotal) return ''
+  return muted(`Positions fetched for ${vm.positionsDone} of ${vm.positionsTotal} analysed games` + (vm.fetchingPositions ? ', newest first' : '') +
+    '. The rest come in while this page is open, about 25 games a minute; on mobile data, games over a week old wait for Wi-Fi.', 12)
 }
 
 /** Enemy heroes in the order chosen: the games you lost or won against them, win rate, games or how recent. */
@@ -554,7 +575,7 @@ function friendsScreen(ids) {
         2: `Heroes you picked in ${poolN} games ${where}, with how often and the record on each.`,
         3: `Heroes you and ${focusName} have both picked, in different games, in ${poolN} games ${where}, and each of your records on them.`,
         5: `The heroes on the other team in ${poolN} games ${where}, and how you did against each.`,
-        6: `Your record in ${poolN} games ${where}, by side, game length and your role.`,
+        6: `Your record in ${poolN} games ${where}, by side, game length and your role, and ` + (group ? "each one's role." : `${focusName}'s role and yours together.`),
       }[s.tab] ?? (group ? 'Each set of heroes you all picked' : `Each pair of heroes you and ${focusName} picked`) + ` in ${poolN} games ${where}. A set picked again in another game adds to its count and win rate.`)
     }
     switch (s.tab) {
@@ -589,7 +610,17 @@ function friendsScreen(ids) {
       }
       case 5: out += enemyList(M.enemyStats(pool), 'Enemy heroes'); break
       case 6:
-        out += `<div class="col gap6">${label('Radiant or Dire')}${list(M.sideCounts(pool).map(countRow))}${label('Game length', 'pt8')}${list(M.lengthCounts(pool).map(countRow))}${label('Your role', 'pt8')}${roleList(pool)}</div>`
+        out += `<div class="col gap6">${label('Radiant or Dire')}${list(M.sideCounts(pool).map(countRow))}${label('Game length', 'pt8')}${list(M.lengthCounts(pool).map(countRow))}${label('Your role', 'pt8')}${roleList(pool)}` +
+          // Each friend's position, and their record in it: against you, their wins are your losses.
+          (group ? ids : [focus]).map(id => {
+            const name = vm.nameOf(id)
+            return label(`${name}'s role`, 'pt8') + roleList(pool.filter(g => g.others.has(id)), name, g => data.posOf(g, id), g => data.wonBy(g, id))
+          }).join('') +
+          (group ? '' : (() => {
+            const pairs = data.rolePairs(focus, focusName)
+            return label('Your roles together', 'pt8') + (pairs.length === 0 ? muted('No game together with both your positions known yet.')
+              : list(pairs.map(countRow)) + muted(`Your record on the same team, by your position and ${focusName}'s.`, 12))
+          })()) + '</div>'
         break
     }
   }
@@ -623,17 +654,17 @@ function gameCard(g, ids) {
     tag = `<span class="tag" style="color:${a ? C.accent : C.orange}">${a ? 'with' : 'against'}</span>`
   }
   let out = `<div class="row gap8">${resultBadge(won(g))}${tag}${muted(`${modeName(g.mode, g.lobby)} · ${Math.floor(g.duration / 60)}m`, 12, 'grow')}${muted(ago(g.start + g.duration), 12)}</div>`
-  out += `<div class="row">${heroImg(g.me.hero, 56)}<div class="grow pl10"><div class="fg12 ellipsis">You · ${esc(heroName(g.me.hero))}</div><div class="mono bold">${kda(g.me) ?? '–'}</div></div>`
+  out += `<div class="row">${heroImg(g.me.hero, 56)}<div class="grow pl10"><div class="fg12 ellipsis">You · ${esc(heroName(g.me.hero))}</div><div class="mono bold">${kda(g.me) ?? '–'}</div>${g.pos ? muted(posName(g.pos), 11) : ''}</div>`
   if (!group) {
     const them = g.others.get(ids[0])
-    if (them) out += `${heroImg(them.hero, 56)}<div class="grow pl10"><div class="fg12 ellipsis">${esc(heroName(them.hero))}</div><div class="mono bold"${kda(them) ? '' : ` style="color:${C.muted}"`}>${kda(them) ?? 'private'}</div></div>`
+    if (them) out += `${heroImg(them.hero, 56)}<div class="grow pl10"><div class="fg12 ellipsis">${esc(heroName(them.hero))}</div><div class="mono bold"${kda(them) ? '' : ` style="color:${C.muted}"`}>${kda(them) ?? 'private'}</div>${them.pos ? muted(posName(them.pos), 11) : ''}</div>`
   }
   out += '</div>'
   if (group) {
     // Each friend's hero, with an orange ring on whoever was against you.
     out += `<div class="row gap8 top">${ids.map(id => {
       const seat = g.others.get(id)
-      return `<div class="grow col center">${seat ? heroImg(seat.hero, 52, ally(g, id) ? null : C.orange) : ''}<div class="muted ellipsis fg11">${esc(vm.nameOf(id))}</div><div class="mono fg11">${seat ? kda(seat) ?? '' : ''}</div></div>`
+      return `<div class="grow col center">${seat ? heroImg(seat.hero, 52, ally(g, id) ? null : C.orange) : ''}<div class="muted ellipsis fg11">${esc(vm.nameOf(id))}</div><div class="mono fg11">${seat ? kda(seat) ?? '' : ''}</div>${seat?.pos ? muted(posName(seat.pos), 11) : ''}</div>`
     }).join('')}</div>`
   }
   return card(out, 'col gap8', () => vm.nav.open(`match/${g.id}`))
@@ -718,7 +749,7 @@ function playerRow(p, r, s) {
   const mine = p.id != null && p.id === vm.me
   const friendChip = p.id != null && !mine ? chip(vm.isSaved(p.id) ? '★' : '+ friend', vm.isSaved(p.id), () => vm.toggleSaved(p.id, p.name)) : ''
   const nameLine = `<div class="row gap6"><span class="strong ellipsis"${p.id == null ? ` style="color:${C.muted}"` : ''}>${esc(playerName(p))}</span>${r ? gradeBadge(r.grade) : ''}</div>`
-  const sub = muted([heroName(p.hero), r ? posName(r.pos) : null, p.rankTier != null ? M.rankName(p.rankTier) : null].filter(Boolean).join(' · '), 12, 'ellipsis')
+  const sub = muted([heroName(p.hero), r ? posName(r.pos) : p.pos ? posName(p.pos) : null, p.rankTier != null ? M.rankName(p.rankTier) : null].filter(Boolean).join(' · '), 12, 'ellipsis')
   const figs = `<div class="pfigs"><span class="mono bold">${p.kills}/${p.deaths}/${p.assists}</span>` +
     `<span class="muted fg11">${short(p.netWorth)} NW · ${p.lastHits}/${p.denies} · ${p.gpm}/${p.xpm}</span></div>`
   let row = `<div class="row gap10 prow${p.id != null && !mine ? ' click' : ''}" ${p.id != null && !mine ? act(() => vm.openPlayer(p)) : ''}>` +
@@ -768,7 +799,7 @@ function analysisView(m, a, s) {
       `<div class="fg13 readable">${esc(capital(r.text))}.</div>`, `col gap8${r.isMe ? ' me' : ''}`)
   }))
   out += muted('How it\'s rated: a score out of 100 from how each player did on their hero against everyone else on it (OpenDota\'s benchmarks: GPM, XPM, last hits, damage), their share of their team\'s kills, how often they died, their share of the team\'s hero damage, and tower damage for cores or healing, wards and stuns for supports. Winners get 4 points more. ' +
-    (a.parsed ? 'Roles come from the lanes OpenDota saw in the replay.' : "OpenDota hasn't analysed this game, so roles are guessed from net worth on each team, and lanes and wards don't count."), 11)
+    (a.parsed ? "Roles are OpenDota's estimate from the replay, weighing the whole team's lanes and farm, so a lane swap or a support in mid is rated in the role they played." : "OpenDota hasn't analysed this game, so roles are guessed from net worth on each team, and lanes and wards don't count."), 11)
   return out
 }
 

@@ -1,6 +1,6 @@
 // OpenDota's free public API, and fortnite-api.com. Both answer requests from a browser, so the page needs no server.
 
-import { rankName } from './model.js'
+import { matchPosition, rankName } from './model.js'
 
 export class ApiError extends Error {}
 
@@ -35,6 +35,7 @@ export async function get(path) {
     }
     if (r.ok) return r.json()
     last = new ApiError(`OpenDota answered ${r.status}`)
+    last.status = r.status
     // Too many requests or a server error may pass; anything else (a wrong ID) won't.
     if (r.status !== 429 && r.status < 500) throw last
   }
@@ -143,6 +144,8 @@ export function parseMatch(o) {
     // Known only once OpenDota has analysed the game (its replay).
     lane: p.lane_role ?? null,
     roaming: !!p.is_roaming,
+    // OpenDota's estimate of the position played, from the whole team's lanes and farm; without one, the lane.
+    pos: matchPosition(p, o.duration),
     laneEff: p.lane_efficiency_pct ?? null,
     teamfight: p.teamfight_participation ?? null,
     stuns: p.stuns ?? null,

@@ -1,7 +1,7 @@
 // A written analysis of one game: each player rated from how they did against the other nine, best to worst, with what
 // stood out for them, and how the game went.
 
-import { position, posName, short } from './model.js'
+import { posName, short } from './model.js'
 
 /** The benchmarks that count towards the rating: how a player did against everyone else on the same hero. */
 const RATED = new Set(['gold_per_min', 'xp_per_min', 'kills_per_min', 'assists_per_min', 'last_hits_per_min', 'hero_damage_per_min', 'tower_damage'])
@@ -41,11 +41,12 @@ export function analyse(m, { name, heroName, me }) {
   const parsed = m.players.some(p => p.lane != null)
   const teams = { Radiant: m.players.filter(p => p.slot < 128), Dire: m.players.filter(p => p.slot >= 128) }
 
-  // Positions: from the lanes when OpenDota has analysed the game, otherwise by net worth on each team.
+  // Positions: OpenDota's estimate when it has analysed the game, which weighs the whole team, so a lane swap or a
+  // support in mid is rated in the role they played; otherwise by net worth on each team.
   const pos = new Map()
   for (const team of Object.values(teams)) {
     const byNw = [...team].sort((a, b) => b.netWorth - a.netWorth)
-    for (const p of team) pos.set(p, (p.lane != null ? position(p.lane, p.lastHits, m.duration, p.roaming) : null) ?? byNw.indexOf(p) + 1)
+    for (const p of team) pos.set(p, p.pos ?? byNw.indexOf(p) + 1)
   }
 
   const rows = m.players.map(p => {
