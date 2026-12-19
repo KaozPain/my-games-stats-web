@@ -9,7 +9,7 @@ import { esc, screen, title } from './views.js'
 function parse(hash) {
   const [name, arg] = hash.replace(/^#\/?/, '').split('/')
   switch (name) {
-    case 'dota': case 'setup': case 'settings': case 'fortnite': case 'combo': case 'compare': case 'draft':
+    case 'dota': case 'setup': case 'settings': case 'fortnite': case 'combo': case 'compare': case 'draft': case 'items':
       return { name }
     case 'friends': {
       const ids = (arg ?? '').split(',').map(Number).filter(n => n > 0)

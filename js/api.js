@@ -58,7 +58,10 @@ const text = v => (v == null || v === '' ? null : String(v))
 
 const cdn = img => (img ? `https://cdn.cloudflare.steamstatic.com${img}` : null)
 
-/** Heroes from OpenDota's heroStats, with their tags and win rate in recent public games, by ID. */
+/**
+ * Heroes from OpenDota's heroStats, with their tags, win rate in recent public games, name in Dota's files
+ * (npc_dota_hero_ left off) and whether they're melee, by ID.
+ */
 export function parseHeroes(list) {
   const out = new Map()
   for (const h of Array.isArray(list) ? list : Object.values(list ?? {})) {
@@ -69,16 +72,19 @@ export function parseHeroes(list) {
       img: cdn(h.img),
       roles: h.roles ?? [],
       pubWin: picks > 0 ? (h.pub_win ?? 0) / picks : null,
+      key: (text(h.name) ?? '').replace(/^npc_dota_hero_/, ''),
+      melee: h.attack_type === 'Melee',
     })
   }
   return out
 }
 
+/** Items from OpenDota's constants, with their cost, OpenDota's kind for them (consumable, component, epic…) and their tier if they're neutral items. */
 export function parseItems(o) {
   const out = []
   for (const [key, it] of Object.entries(o ?? {})) {
     if (it?.id == null) continue
-    out.push({ id: it.id, key, name: text(it.dname) ?? key, img: cdn(it.img) })
+    out.push({ id: it.id, key, name: text(it.dname) ?? key, img: cdn(it.img), cost: +it.cost || 0, qual: text(it.qual), tier: it.tier == null ? null : +it.tier })
   }
   return out
 }
@@ -109,7 +115,7 @@ export const parseInfo = o => ({
   country: text(o.profile?.loccountrycode),
 })
 
-/** The benchmarks shown, in order, with their labels. */
+/** The benchmarks shown, in order, with their labels: how a player did against everyone else on the same hero. */
 const BENCH = [
   ['gold_per_min', 'GPM'], ['xp_per_min', 'XPM'], ['kills_per_min', 'Kills per min'], ['deaths_per_min', 'Deaths per min'],
   ['assists_per_min', 'Assists per min'], ['last_hits_per_min', 'Last hits per min'], ['hero_damage_per_min', 'Hero damage per min'],
@@ -127,12 +133,29 @@ export function parseMatch(o) {
     assists: p.assists ?? 0,
     netWorth: p.net_worth ?? 0,
     lastHits: p.last_hits ?? 0,
+    denies: p.denies ?? 0,
+    gpm: p.gold_per_min ?? 0,
+    xpm: p.xp_per_min ?? 0,
+    level: p.level ?? 0,
+    heroDamage: p.hero_damage ?? 0,
+    towerDamage: p.tower_damage ?? 0,
+    healing: p.hero_healing ?? 0,
+    // Known only once OpenDota has analysed the game (its replay).
+    lane: p.lane_role ?? null,
+    roaming: !!p.is_roaming,
+    laneEff: p.lane_efficiency_pct ?? null,
+    teamfight: p.teamfight_participation ?? null,
+    stuns: p.stuns ?? null,
+    obs: p.obs_placed ?? null,
+    sen: p.sen_placed ?? null,
+    stacked: p.camps_stacked ?? null,
+    firstBlood: !!p.firstblood_claimed,
     rankTier: p.rank_tier ?? null,
     items: [0, 1, 2, 3, 4, 5].map(i => p[`item_${i}`] ?? 0),
     backpack: [0, 1, 2].map(i => p[`backpack_${i}`] ?? 0),
     neutral: p.item_neutral ?? 0,
     purchases: (p.purchase_log ?? []).filter(b => b?.key).map(b => ({ time: b.time ?? 0, key: b.key })),
-    benchmarks: p.benchmarks ? BENCH.filter(([k]) => p.benchmarks[k]).map(([k, label]) => ({ label, raw: +p.benchmarks[k].raw || 0, pct: +p.benchmarks[k].pct || 0 })) : [],
+    benchmarks: p.benchmarks ? BENCH.filter(([k]) => p.benchmarks[k]).map(([k, label]) => ({ key: k, label, raw: +p.benchmarks[k].raw || 0, pct: +p.benchmarks[k].pct || 0 })) : [],
   })).sort((a, b) => a.slot - b.slot)
   return {
     id: o.match_id,

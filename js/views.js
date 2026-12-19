@@ -1,6 +1,8 @@
 // Every screen, as HTML: a port of the Android app's Compose screens.
 
+import { analyse, joinAnd, who } from './analysis.js'
 import { FN_ACCOUNT_TYPES, FN_INPUTS, FN_KEY_URL } from './api.js'
+import { heroThreats, recommendItems, THREATS, trackable, turnsInvisible } from './items.js'
 import * as M from './model.js'
 import { fnKey, vm } from './state.js'
 import { effect, on, st } from './ui.js'
@@ -72,7 +74,7 @@ function sortBar(key, options) {
 }
 
 /** Chips to choose the time your Dota games count over; the same everywhere, and kept for next time. */
-const periodBar = () => chipRow('Period', Object.entries(M.PERIODS).map(([p, l]) => chip(l, vm.period === p, () => vm.changePeriod(p))).join(''))
+const periodBar = () => chipRow('Period', M.PERIOD_KEYS.map(p => chip(M.periodLabel(p), vm.period === p, () => vm.changePeriod(p))).join(''))
 
 const copied = { id: null }
 
@@ -111,6 +113,7 @@ export function title(route) {
     case 'combo': return 'Hero combo search'
     case 'compare': return 'Compare friends'
     case 'draft': return 'Hero suggestions'
+    case 'items': return 'Item builder'
   }
   return 'My Games Stats'
 }
@@ -127,6 +130,7 @@ export function screen(route) {
     case 'combo': return comboSearchScreen()
     case 'compare': return compareScreen()
     case 'draft': return draftScreen()
+    case 'items': return itemsScreen()
   }
   return gamesScreen()
 }
@@ -364,6 +368,7 @@ function friendsTab(s) {
 /** Hero suggestions and combo search, then every hero with your record on it; a hero opens its counters and matchups. */
 function heroesTab(s) {
   let out = card(`<div class="grow">${strong('Hero suggestions')}${muted('Add the heroes picked so far and get heroes that counter the enemies and suit your team', 12)}</div><span class="chev">›</span>`, 'row', () => vm.nav.open('draft'))
+  out += card(`<div class="grow">${strong('Item builder')}${muted('Pick your hero and both teams and get the items to buy against them', 12)}</div><span class="chev">›</span>`, 'row', () => vm.openItemBuilder())
   out += card(`<div class="grow">${strong('Hero combo search')}${muted('Public games with the heroes you pick on each side, and who won', 12)}</div><span class="chev">›</span>`, 'row', () => vm.nav.open('combo'))
   out += field('hero-q', 'Find a hero', s.heroQuery, v => { s.heroQuery = v })
   out += sortBar('heroes', ['GAMES', 'RECENT', 'BEST', 'WORST', 'NAME'])
@@ -405,6 +410,7 @@ function statsTab() {
     muted([info?.mmr != null ? `MMR about ${info.mmr} (OpenDota's estimate)` : null, info?.country ? `Country: ${info.country}` : null, `${vm.history.length} games stored`].filter(Boolean).join(' · ')) +
     `<div class="row gap16">${extLink('Steam profile', steamUrl(me))}${extLink('OpenDota', `https://www.opendota.com/players/${me}`)}</div>`, 'col gap4')
   out += `<div class="col gap6">${label('Win rate by role', 'pt8')}${roleCards(vm.games)}</div>`
+  out += patchList(vm.games, 'Win rate by patch')
   if (vm.totals.length) {
     out += label('Lifetime, average per game', 'pt8') + grid3(vm.totals.map(t => statCard(t.label, t.average, t.sum)))
   }
@@ -429,6 +435,18 @@ function roleCards(games) {
   if (roles.length === 0) return roleList(games)
   return grid3(roles.map(c => statCard(c.label, `${pct(c.win, c.games)}%`, `${c.win}W ${c.games - c.win}L · ${c.games} games`, rateColor(c.win, c.games)))) +
     muted(`From the ${roles.reduce((t, c) => t + c.games, 0)} of ${games.length} games OpenDota has analysed: the role comes from your lane, your last hits and whether you roamed.`, 12)
+}
+
+/**
+ * Your record in each patch you played in, newest first: patches change heroes and items, so a hero that did well for
+ * you in one may not in the next.
+ */
+function patchList(games, heading) {
+  const patches = M.patchCounts(games)
+  if (patches.length === 0) return ''
+  const s = st(`patches:${heading}`, { all: false })
+  return `<div class="col gap6">${label(heading, 'pt8')}${list((s.all ? patches : patches.slice(0, 4)).map(countRow))}` +
+    (patches.length > 4 ? link(s.all ? 'Show fewer' : `All ${patches.length} patches`, () => { s.all = !s.all }) : '') + '</div>'
 }
 
 /** Your record as carry, mid, offlane, support and hard support, with how many games that's from. */
@@ -630,49 +648,128 @@ function comboRow(c, ids) {
 
 // ----- one game, all ten players -----
 
+/** What to call a player in a game: You, their name, or Anonymous for private match data. */
+const playerName = p => (p.id != null && p.id === vm.me ? 'You' : p.name ?? (p.id == null ? 'Anonymous' : `ID ${p.id}`))
+
+const ordinal = n => `${n}${n % 100 >= 11 && n % 100 <= 13 ? 'th' : ['th', 'st', 'nd', 'rd'][n % 10] ?? 'th'}`
+
+const capital = t => t.charAt(0).toUpperCase() + t.slice(1)
+
+/** A grade as a small coloured badge: S and A green to blue, B yellow, C orange, D red. */
+const gradeBadge = (g, big = false) => `<span class="grade g${g}${big ? ' big' : ''}">${g}</span>`
+
 function matchScreen(id) {
   effect(`match:${id}`, () => vm.openMatch(id))
-  const s = st(`match:${id}`, { opened: null, benched: null, graph: 0 })
+  const s = st(`match:${id}`, { opened: null, benched: null, graph: 0, tab: 0 })
   const m = vm.match?.id === id ? vm.match : null
   if (!m) return `<div class="stack">${muted(vm.matchError ?? 'Loading the game…')}</div>`
-  let out = card(`<div class="row"><div class="grow strong" style="color:${m.radiantWin ? C.green : C.muted}">Radiant</div><div class="score mono">${m.radiantScore}  –  ${m.direScore}</div><div class="grow strong tr" style="color:${m.radiantWin ? C.muted : C.green}">Dire</div></div>` +
-    muted(`${m.radiantWin ? 'Radiant' : 'Dire'} won · ${modeName(m.mode, m.lobby)} · ${Math.floor(m.duration / 60)}m · ${agoText(m.start + m.duration)}`, 12, 'tc'), 'col gap4')
+  const a = analyse(m, { name: playerName, heroName, me: vm.me })
+  const byPlayer = new Map(a?.ranked.map(r => [r.p, r]) ?? [])
+  const mine = m.players.find(p => p.id != null && p.id === vm.me)
+  const length = `${Math.floor(m.duration / 60)}:${String(m.duration % 60).padStart(2, '0')}`
+
+  // The score, each side in its colour, the winner marked.
+  let out = `<div class="card scoreboard">` +
+    `<div class="sb-side radiant${m.radiantWin ? ' win' : ''}"><span class="sb-name">Radiant</span>${m.radiantWin ? '<span class="sb-won">WON</span>' : ''}</div>` +
+    `<div class="sb-mid"><div class="sb-score mono"><span class="r">${m.radiantScore}</span><span class="dash">–</span><span class="d">${m.direScore}</span></div><div class="muted fg12">${length}</div></div>` +
+    `<div class="sb-side dire${m.radiantWin ? '' : ' win'}"><span class="sb-name">Dire</span>${m.radiantWin ? '' : '<span class="sb-won">WON</span>'}</div></div>`
+  out += muted([modeName(m.mode, m.lobby), agoText(m.start + m.duration), mine ? (radiant(mine) === m.radiantWin ? 'You won' : 'You lost') : null, `Match ${m.id}`].filter(Boolean).join(' · '), 12, 'tc')
+  out += tabs(['Scoreboard', 'Analysis'], s.tab, i => { s.tab = i })
+  if (s.tab === 1) return `<div class="stack gap10">${out}${analysisView(m, a, s)}</div>`
+
+  if (a) {
+    // The verdict: the best player, the roughest game, and you.
+    const best = a.ranked[0]
+    const worst = a.ranked[a.ranked.length - 1]
+    const me = a.ranked.find(r => r.isMe)
+    const vline = (tag, r, cls) => `<div class="row gap10">${heroImg(r.p.hero, 44)}<div class="grow"><div class="row gap6"><span class="vtag ${cls}">${tag}</span>${strong(r.who, 'fg14')}</div>${muted(`${r.hero} · ${r.p.kills}/${r.p.deaths}/${r.p.assists}`, 12)}</div>${gradeBadge(r.grade)}</div>`
+    out += card(`<div class="row">${label('Verdict', 'grow')}${link('Full analysis ›', () => { s.tab = 1 })}</div>` + vline('BEST', best, 'best') +
+      (me && me !== best && me !== worst ? vline(`YOU · ${ordinal(me.rank)}`, me, 'you') : '') + vline('WORST', worst, 'worst'), 'col gap8')
+  }
+
   let graph
   if (m.goldAdv.length) {
     graph = `<div class="row gap6">${chip('Gold lead', s.graph === 0, () => { s.graph = 0 })}${chip('XP lead', s.graph === 1, () => { s.graph = 1 })}</div>` +
       leadGraph(s.graph === 0 || m.xpAdv.length === 0 ? m.goldAdv : m.xpAdv)
   } else {
-    graph = muted("OpenDota hasn't analysed this game, so there's no gold or XP graph and no purchase log yet.")
+    graph = muted("OpenDota hasn't analysed this game, so there's no gold or XP graph, purchase log, lanes or wards yet.")
     const req = vm.parseRequested.get(m.id)
     if (req === true) graph += muted('Analysis requested. It usually takes a few minutes, if the replay is still available.') + link('Check again', () => vm.reloadMatch(m.id))
     else if (req === false) graph += muted("OpenDota didn't accept the request. Try again later.")
     else graph += button('Request analysis', () => vm.requestParse(m.id))
   }
   out += card(graph, 'col gap8')
-  m.players.forEach((p, i) => {
-    if (i === 0 || radiant(m.players[i - 1]) !== radiant(p)) {
-      out += label((radiant(p) ? 'Radiant' : 'Dire') + (radiant(p) === m.radiantWin ? ' · won' : ''), 'pt6')
-    }
-    const mine = p.id != null && p.id === vm.me
-    const nw = p.netWorth >= 1000 ? `${Math.floor(p.netWorth / 1000)}k` : `${p.netWorth}`
-    const friendChip = p.id != null && !mine ? chip(vm.isSaved(p.id) ? '★' : '+ friend', vm.isSaved(p.id), () => vm.toggleSaved(p.id, p.name)) : ''
-    const name = mine ? 'You' : p.name ?? (p.id == null ? 'Anonymous' : `ID ${p.id}`)
-    let row = line(heroImg(p.hero, 56), `<div class="strong ellipsis"${p.id == null ? ` style="color:${C.muted}"` : ''}>${esc(name)}</div>`,
-      muted([p.rankTier != null ? M.rankName(p.rankTier) : null, `${nw} net worth`, `${p.lastHits} LH`].filter(Boolean).join(' · '), 12),
-      `<span class="mono bold px8">${p.kills}/${p.deaths}/${p.assists}</span>${friendChip}`,
-      p.id != null && !mine ? () => vm.openPlayer(p) : null, mine ? 'me' : 'player')
-    // What they ended the game with: six slots, the neutral item, then the backpack, faded.
-    row += `<div class="row gap3 items">${p.items.map(it => itemIcon(it, 34)).join('')}<span class="w4"></span>${p.neutral ? itemIcon(p.neutral, 30) : ''}${p.backpack.filter(Boolean).map(it => itemIcon(it, 24, true)).join('')}</div>`
-    if (p.purchases.length) row += `<span class="sublink" ${act(() => { s.opened = s.opened === p.slot ? null : p.slot })}>${s.opened === p.slot ? 'Hide purchases' : `Purchases (${p.purchases.length}) ›`}</span>`
-    if (p.benchmarks.length) row += `<span class="sublink" ${act(() => { s.benched = s.benched === p.slot ? null : p.slot })}>${s.benched === p.slot ? 'Hide benchmarks' : 'Benchmarks ›'}</span>`
-    if (s.benched === p.slot) row += benchList(p.benchmarks)
-    if (s.opened === p.slot) {
-      row += `<div class="flow">${p.purchases.map(b => `<div class="col center">${itemIcon(vm.itemsByKey.get(b.key)?.id ?? 0, 34)}<span class="mono muted fg10">${M.clock(b.time)}</span></div>`).join('')}</div>`
-    }
-    out += `<div class="col">${row}</div>`
-  })
+
+  for (const team of ['Radiant', 'Dire']) {
+    const players = m.players.filter(p => (team === 'Radiant') === radiant(p))
+    const won = (team === 'Radiant') === m.radiantWin
+    const nw = players.reduce((t, p) => t + p.netWorth, 0)
+    let rows = `<div class="team-head ${team.toLowerCase()}"><span class="strong">${team}</span>${won ? '<span class="sb-won">WON</span>' : ''}<span class="grow"></span>` +
+      `<span class="muted fg12">${players.reduce((t, p) => t + p.kills, 0)} kills · ${short(nw)} net worth</span></div>`
+    for (const p of players) rows += playerRow(p, byPlayer.get(p), s)
+    out += `<div class="team ${team.toLowerCase()}">${rows}</div>`
+  }
   out += extLink('Open the full game on OpenDota', `https://www.opendota.com/matches/${m.id}`)
-  return `<div class="stack gap8">${out}</div>`
+  return `<div class="stack gap10">${out}</div>`
+}
+
+/** One player on the scoreboard: hero, name, rank in the analysis, K/D/A, farm, then items and what opens under them. */
+function playerRow(p, r, s) {
+  const mine = p.id != null && p.id === vm.me
+  const friendChip = p.id != null && !mine ? chip(vm.isSaved(p.id) ? '★' : '+ friend', vm.isSaved(p.id), () => vm.toggleSaved(p.id, p.name)) : ''
+  const nameLine = `<div class="row gap6"><span class="strong ellipsis"${p.id == null ? ` style="color:${C.muted}"` : ''}>${esc(playerName(p))}</span>${r ? gradeBadge(r.grade) : ''}</div>`
+  const sub = muted([heroName(p.hero), r ? posName(r.pos) : null, p.rankTier != null ? M.rankName(p.rankTier) : null].filter(Boolean).join(' · '), 12, 'ellipsis')
+  const figs = `<div class="pfigs"><span class="mono bold">${p.kills}/${p.deaths}/${p.assists}</span>` +
+    `<span class="muted fg11">${short(p.netWorth)} NW · ${p.lastHits}/${p.denies} · ${p.gpm}/${p.xpm}</span></div>`
+  let row = `<div class="row gap10 prow${p.id != null && !mine ? ' click' : ''}" ${p.id != null && !mine ? act(() => vm.openPlayer(p)) : ''}>` +
+    `${r ? `<span class="rank">${r.rank}</span>` : ''}${heroImg(p.hero, 56)}<div class="grow">${nameLine}${sub}</div>${figs}</div>`
+  // What they ended the game with: six slots, the neutral item, then the backpack, faded.
+  row += `<div class="row gap3 items">${p.items.map(it => itemIcon(it, 34)).join('')}<span class="w4"></span>${p.neutral ? itemIcon(p.neutral, 30) : ''}${p.backpack.filter(Boolean).map(it => itemIcon(it, 24, true)).join('')}</div>`
+  const subs = []
+  if (p.purchases.length) subs.push(`<span class="sublink" ${act(() => { s.opened = s.opened === p.slot ? null : p.slot })}>${s.opened === p.slot ? 'Hide purchases' : `Purchases (${p.purchases.length}) ›`}</span>`)
+  if (p.benchmarks.length) subs.push(`<span class="sublink" ${act(() => { s.benched = s.benched === p.slot ? null : p.slot })}>${s.benched === p.slot ? 'Hide benchmarks' : 'Benchmarks ›'}</span>`)
+  if (subs.length || friendChip) row += `<div class="row">${subs.join('')}<span class="grow"></span>${friendChip}</div>`
+  if (s.benched === p.slot) row += benchList(p.benchmarks)
+  if (s.opened === p.slot) {
+    row += `<div class="flow pad6">${p.purchases.map(b => `<div class="col center">${itemIcon(vm.itemsByKey.get(b.key)?.id ?? 0, 34)}<span class="mono muted fg10">${M.clock(b.time)}</span></div>`).join('')}</div>`
+  }
+  return `<div class="col player${mine ? ' me' : ''}">${row}</div>`
+}
+
+/** The written analysis: how the game went, who did best and worst and why, you, then all ten from best to worst. */
+function analysisView(m, a, s) {
+  if (!a) return muted('This game was too short, or had too few players, to rate anyone: an abandon or a remake, most likely.')
+  const best = a.ranked[0]
+  const worst = a.ranked[a.ranked.length - 1]
+  const me = a.ranked.find(r => r.isMe)
+  const teamLine = team => {
+    const rs = a.ranked.filter(r => r.side === team)
+    return `On ${team}, ${rs[0].who === 'You' ? 'you were' : `${rs[0].who} (${rs[0].hero}) was`} the best and ${rs[4].who === 'You' ? 'you' : `${rs[4].who} (${rs[4].hero})`} the weakest.`
+  }
+  let text = `<p>${esc(a.story)}</p>` +
+    `<p><b class="c-best">Best player:</b> ${esc(`${who(best)} ${best.text}.`)}</p>` +
+    `<p><b class="c-worst">Roughest game:</b> ${esc(`${who(worst)} ${worst.text}.`)}</p>` +
+    `<p>${esc(`${teamLine(m.radiantWin ? 'Radiant' : 'Dire')} ${teamLine(m.radiantWin ? 'Dire' : 'Radiant')}`)}</p>`
+  if (me) {
+    const tops = me.good.slice(0, 3).map(x => x[1])
+    const lows = me.bad.slice(0, 3).map(x => x[1])
+    text += `<p><b class="c-you">You:</b> ${esc(`${ordinal(me.rank)} of 10 and ${ordinal(me.teamRank)} on ${me.side}, on ${me.hero} as ${posName(me.pos).toLowerCase()}, grade ${me.grade} (${me.score}/100).`)}` +
+      (tops.length ? ` ${esc(`You ${joinAnd(tops)}.`)}` : '') +
+      (lows.length ? ` ${esc(`To work on: you ${joinAnd(lows)}.`)}` : tops.length ? '' : ' Nothing stood out either way.') + '</p>'
+  }
+  let out = card(label('What happened') + `<div class="prose">${text}</div>`, 'col gap8')
+  out += label('Best to worst', 'pt6')
+  out += list(a.ranked.map(r => {
+    const tint = r.side === 'Radiant' ? 'radiant' : 'dire'
+    return card(`<div class="row gap10"><span class="rank big">${r.rank}</span>${heroImg(r.p.hero, 56)}<div class="grow">` +
+      `<div class="row gap6"><span class="dot ${tint}"></span>${strong(r.who, 'fg14')}</div>${muted(`${r.hero} · ${posName(r.pos)} · ${r.p.kills}/${r.p.deaths}/${r.p.assists}`, 12, 'ellipsis')}</div>` +
+      `<div class="col center gap2">${gradeBadge(r.grade, true)}<span class="muted fg11">${r.score}</span></div></div>` +
+      `<span class="meter wide"><span class="g${r.grade}" style="width:${r.score}%"></span></span>` +
+      `<div class="fg13 readable">${esc(capital(r.text))}.</div>`, `col gap8${r.isMe ? ' me' : ''}`)
+  }))
+  out += muted('How it\'s rated: a score out of 100 from how each player did on their hero against everyone else on it (OpenDota\'s benchmarks: GPM, XPM, last hits, damage), their share of their team\'s kills, how often they died, their share of the team\'s hero damage, and tower damage for cores or healing, wards and stuns for supports. Winners get 4 points more. ' +
+    (a.parsed ? 'Roles come from the lanes OpenDota saw in the replay.' : "OpenDota hasn't analysed this game, so roles are guessed from net worth on each team, and lanes and wards don't count."), 11)
+  return out
 }
 
 /** Radiant's lead each minute as bars: green above the line while Radiant is ahead, red below while Dire is. */
@@ -704,7 +801,7 @@ function heroScreen(id) {
   effect(`pro:${id}`, () => vm.loadProMatchups(id))
   effect(`pub:${id}`, () => vm.loadHeroData([id]))
   effect(`build:${id}`, () => vm.loadItemBuild(id))
-  const s = st(`hero:${id}`, { source: 0, sort: 0 })
+  const s = st(`hero:${id}`, { source: 0, sort: 0, pos: 0 })
   const name = heroName(id)
   const asHero = vm.games.filter(g => g.me.hero === id)
   const vsHero = vm.games.filter(g => g.enemies.includes(id))
@@ -722,7 +819,12 @@ function heroScreen(id) {
     statCard('you against it', vsHero.length ? `${pct(vw, vsHero.length)}%` : '–', `${vw}W ${vsHero.length - vw}L`, rateColor(vw, vsHero.length)),
   ])
   if (asHero.some(g => g.pos != null)) out += `<div class="col gap6">${label(`You as ${name}, by role`, 'pt6')}${roleList(asHero)}</div>`
-  out += teamCombosCard(id) + itemBuildCard(id) + countersCard(id)
+  if (asHero.length) out += patchList(asHero, `You as ${name}, by patch`)
+  out += teamCombosCard(id)
+  out += `<div class="col gap8">${label(`${name}'s items this patch`, 'pt6')}${posChips(id, s.pos, p => { s.pos = p })}</div>`
+  out += itemBuildCard(id, s.pos) + neutralCard(id, s.pos)
+  out += card(`<div class="grow">${strong(`Items for ${name} against an enemy team`)}${muted('Pick the heroes in the game and get what to buy against them', 12)}</div><span class="chev">›</span>`, 'row', () => vm.openItemBuilder(id))
+  out += countersCard(id)
   out += label(`Matchups: ${name} against each hero`, 'pt6')
   out += chipRow(null, chip('Your games', s.source === 0, () => { s.source = 0 }) + chip('Pro games', s.source === 1, () => { s.source = 1 }) +
     '<span class="w8"></span>' + chip('Most games', s.sort === 0, () => { s.sort = 0 }) + chip('Best', s.sort === 1, () => { s.sort = 1 }) + chip('Worst', s.sort === 2, () => { s.sort = 2 }))
@@ -759,18 +861,33 @@ function teamCombosCard(hero) {
   return card(out, 'col gap8')
 }
 
+/** Chips for the positions a hero has enough professional games in this patch to show its items for, and Any. */
+function posChips(hero, chosen, onPick) {
+  const data = vm.heroItems.get(hero)
+  if (!data) return ''
+  const shown = Object.entries(POSITIONS).filter(([p]) => data.games(+p) >= M.HeroItems.MIN_GAMES)
+  if (shown.length < 2) return ''
+  return chipRow('Role', chip('Any', chosen === 0, () => onPick(0)) + shown.map(([p, l]) => chip(l, chosen === +p, () => onPick(+p))).join(''))
+}
+
+/** Where a hero's item figures come from, for position `asked` (0 for any) when they're from `pos` in `games` games this patch. */
+const itemSource = (name, asked, pos, games) =>
+  `From ${num(games)} professional games with ${name} in patch ${M.Patches.dataName}` +
+  (pos !== 0 ? ` as ${posName(pos).toLowerCase()}` : '') +
+  (asked !== 0 && pos === 0 ? ` (too few as ${posName(asked).toLowerCase()}, so every position counts)` : '') + ', from OpenDota.'
+
 /**
- * What a hero buys in recent professional games, phase by phase: the most bought items as a build to follow, and with
- * Details, every item with how often it was bought.
+ * What a hero buys in this patch's professional games in position `pos` (0 for any), phase by phase: the most bought
+ * items as a build to follow, and with Details, every item with how often it was bought.
  */
-function itemBuildCard(hero) {
-  const build = vm.itemBuilds.get(hero)
+function itemBuildCard(hero, pos = 0) {
+  const build = vm.itemBuild(hero, pos)
   const s = st(`build:${hero}`, { details: false })
   let out = `<div class="row">${label('Item build', 'grow')}${build ? link(s.details ? 'Less' : 'Details', () => { s.details = !s.details }) : ''}</div>`
-  if (!build) out += muted('Loading…')
-  else if (build.every(p => p.items.length === 0)) out += muted(`No recent professional games with ${heroName(hero)}.`)
+  if (!build) out += muted(vm.itemsLoading.has(hero) ? 'Loading this patch\'s professional games… (a few seconds)' : "Couldn't load the build from OpenDota.")
+  else if (build.phases.every(p => p.items.length === 0)) out += muted(`No recent professional games with ${heroName(hero)}.`)
   else {
-    out += list(build.filter(p => p.items.length).map(phase => {
+    out += list(build.phases.filter(p => p.items.length).map(phase => {
       let inner = `<div class="row"><span class="strong fg14">${esc(phase.label)}</span>${muted(`  ${phase.window}`, 12, 'pl6')}</div>`
       if (s.details) {
         // Bars against the phase's most bought item.
@@ -781,7 +898,34 @@ function itemBuildCard(hero) {
       }
       return `<div class="col gap6">${inner}</div>`
     }))
-    out += muted(`The items most bought on ${heroName(hero)} in recent professional games, from OpenDota. ×N is how many times.`, 11)
+    out += muted(build.patch ? `${itemSource(heroName(hero), pos, build.pos, build.games)} ×N is how many games it was bought in.`
+      : `The items most bought on ${heroName(hero)} in recent professional games, from OpenDota: this patch's couldn't be loaded. ×N is how many times.`, 11)
+  }
+  return card(out, 'col gap10')
+}
+
+/**
+ * The neutral items professionals pick on a hero in this patch in position `pos` (0 for any), tier by tier: the most
+ * picked artifacts, with how often and the win rate with each, and the enchantments most picked with them.
+ */
+function neutralCard(hero, pos = 0) {
+  const data = vm.heroItems.get(hero)
+  const tiers = data ? data.neutrals(pos, vm.itemsByKey) : []
+  const name = heroName(hero)
+  let out = label('Neutral items')
+  if (!data) out += muted(vm.itemsLoading.has(hero) ? 'Loading…' : "Couldn't load neutral items from OpenDota.")
+  else if (tiers.length === 0) out += muted(`No neutral items recorded for ${name} in professional games this patch.`)
+  else {
+    out += `<div class="tiers">${tiers.map(t => {
+      const picked = t.artifacts.reduce((n, a) => n + a.n, 0)
+      const enchanted = t.enchantments.reduce((n, a) => n + a.n, 0)
+      return `<div class="col gap6"><span class="tier">Tier ${t.tier}</span>` +
+        list(t.artifacts.slice(0, 3).map(a => `<div class="row gap8">${itemIcon(a.item?.id ?? 0, 32)}<span class="grow fg13 ellipsis">${esc(a.name)}</span>` +
+          `<span class="muted fg12 w40 tr">${pct(a.n, picked)}%</span><span class="fg12 w64 tr" style="color:${rateColor(a.w, a.n)}">${pct(a.w, a.n)}% won</span></div>`)) +
+        (t.enchantments.length ? muted('Enchantment: ' + t.enchantments.slice(0, 2).map(e => `${e.name} (${pct(e.n, enchanted)}%, ${pct(e.w, e.n)}% won)`).join(' or '), 12) : '') + '</div>'
+    }).join('')}</div>`
+    const p = data.posFor(pos)
+    out += muted(`${itemSource(name, pos, p, data.games(p))} The first % is how often it's picked in that tier; few picks say little about the win rate.`, 11)
   }
   return card(out, 'col gap10')
 }
@@ -898,7 +1042,7 @@ function draftScreen() {
     })
     return `<div class="stack gap10">${out}</div>`
   }
-  if (picked.length === 0) return `<div class="stack gap10">${out}</div>`
+  if (picked.length === 0) return `<div class="stack gap10">${out}${link('Item builder ›', () => vm.openItemBuilder())}</div>`
   out += `<div class="col gap8">${roleChips(s.role, r => { s.role = r })}${chipRow('Show', chip('Every hero', !s.mine, () => { s.mine = false }) + chip("Heroes I've played", s.mine, () => { s.mine = true }))}</div>`
   out += muted(loading > 0 ? `Loading matchups for ${loading} ${loading === 1 ? 'hero' : 'heroes'}… a few seconds each`
     : vm.heroDataError ?? 'Best picks first. The score adds up how many win-rate points above its usual each one does against each enemy and with each ally.', 12)
@@ -911,7 +1055,132 @@ function draftScreen() {
     'col gap4 pad10', () => vm.nav.open(`hero/${x.hero}`))
   }))
   if (suggestions.length > 20) out += link(s.all ? 'Show fewer' : `Show all ${suggestions.length}`, () => { s.all = !s.all })
+  out += link('Item builder for these teams ›', () => vm.openItemBuilder())
   return `<div class="stack gap10">${out}</div>`
+}
+
+// ----- item builder -----
+
+/**
+ * Pick your hero, your position and the heroes on both teams (the same teams as the hero suggestions), add the items
+ * you've seen on them, and get the items to buy against that enemy team, then the build and neutral items
+ * professionals use on your hero.
+ */
+function itemsScreen() {
+  // picking: 0 none, 1 an enemy, 2 an ally, 3 your hero, 4 an item for the open hero.
+  const s = st('items', { picking: 0, query: '', selected: null })
+  const hero = vm.buildHero != null ? vm.heroes.get(vm.buildHero) : null
+  const enemies = vm.draftEnemies
+  const allies = vm.draftAllies
+  const open = s.selected != null && (enemies.includes(s.selected) || allies.includes(s.selected)) ? s.selected : null
+  effect('heroPositions', () => vm.loadHeroPositions())
+  const load = [vm.buildHero, open, ...allies].filter(h => h != null)
+  effect(`items:${load.join(',')}`, () => load.forEach(h => vm.loadItemBuild(h)))
+  const usual = hero ? Math.min(...M.heroPositions(hero, vm.heroPositions)) : 1
+  const pos = vm.buildPos || (Number.isFinite(usual) ? usual : 1)
+  const itemsOf = h => (vm.draftItems.get(h) ?? []).map(id => vm.items.get(id)).filter(Boolean)
+  const picks = !hero ? [] : recommendItems({
+    hero, pos,
+    enemies: enemies.map(e => vm.heroes.get(e)).filter(Boolean), enemyItems: new Map(enemies.map(e => [e, itemsOf(e)])),
+    allies, allyItems: new Map(allies.map(a => [a, itemsOf(a)])),
+    build: vm.itemBuild(hero.id, pos), allyBuilds: new Map(allies.map(a => [a, vm.itemBuild(a)]).filter(([, b]) => b)),
+    itemsByKey: vm.itemsByKey,
+  })
+  const pickChip = (which, text) => chip(s.picking === which ? 'Picking…' : text, s.picking === which, () => { s.picking = s.picking === which ? 0 : which; s.query = ''; s.selected = null })
+
+  const side = (heading, heroes, max, which) => `<div class="col gap6">${label(heading)}<div class="flow gap8">${heroes.map(h => {
+    const its = vm.draftItems.get(h) ?? []
+    return `<div class="pickhero click${open === h ? ' on' : ''}" ${act(() => { s.selected = open === h ? null : h; s.picking = 0; s.query = '' })}>${heroImg(h, 60)}` +
+      `<div class="muted fg11 ellipsis">${esc(heroName(h))}</div>${its.length ? `<div class="flow gap1">${its.map(i => itemIcon(i, 18)).join('')}</div>` : ''}</div>`
+  }).join('')}${heroes.length < max ? pickChip(which, '+ Add hero') : ''}</div></div>`
+
+  let out = muted("Pick your hero and the heroes in the game, and tap a hero to add the items you've seen on them. You get items against the enemy team, then the build and neutral items professionals use on your hero.")
+  out += card(`<div class="col gap6">${label('Your hero')}<div class="row gap12">${hero ? `${heroImg(hero.id, 72)}<div class="grow">${strong(hero.name)}${muted(posName(pos), 12)}</div>` : '<div class="grow"></div>'}` +
+    `${pickChip(3, hero ? 'Change' : '+ Pick your hero')}</div></div>`, 'col')
+  out += side('Enemy team', enemies, 5, 1)
+  out += side('Your team (not counting you)', allies, 4, 2)
+
+  if (open != null) {
+    const its = vm.draftItems.get(open) ?? []
+    const name = heroName(open)
+    let panel = `<div class="row gap10">${heroImg(open, 44)}<div class="grow strong">${esc(name)}'s items</div>${link('Done', () => { s.selected = null; s.picking = 0 })}</div>`
+    if (its.length === 0) {
+      panel += muted(enemies.includes(open) ? `Add the items you've seen on ${name}: you get items against what they do, a Butterfly or a BKB, say.`
+        : `Add the items ${name} has: a team item they have (Pipe, Greaves, Spirit Vessel…) counts for the whole team.`, 12)
+    }
+    panel += `<div class="flow gap8">${its.map(id => `<div class="col center w52 click" ${act(() => vm.draftItems.set(open, its.filter(x => x !== id)))}>${itemIcon(id, 44)}<span class="muted fg10 clamp2 tc">✕ ${esc(vm.items.get(id)?.name ?? '')}</span></div>`).join('')}` +
+      (its.length < 6 ? chip(s.picking === 4 ? 'Picking…' : '+ Add item', s.picking === 4, () => { s.picking = s.picking === 4 ? 0 : 4; s.query = '' }) : '') + '</div>'
+    panel += `<span class="danger" ${act(() => {
+      vm.draftEnemies = vm.draftEnemies.filter(x => x !== open)
+      vm.draftAllies = vm.draftAllies.filter(x => x !== open)
+      vm.draftItems.delete(open)
+      s.selected = null
+      s.picking = 0
+    })}>Take ${esc(name)} off the team</span>`
+    out += card(panel, 'col gap8 raised')
+  }
+
+  if (s.picking === 4 && open != null) {
+    const q = s.query.trim().toLowerCase()
+    const have = vm.draftItems.get(open) ?? []
+    // With nothing typed, what this hero buys most in professional games; otherwise every item that matches.
+    const items = q === ''
+      ? [...(vm.itemBuild(open)?.buys ?? new Map())].sort((a, b) => b[1] - a[1]).map(([id]) => vm.items.get(id))
+        .filter(it => it && trackable(it) && it.cost >= 1000 && !have.includes(it.id)).slice(0, 18)
+      : [...vm.items.values()].filter(it => trackable(it) && !have.includes(it.id) && it.name.toLowerCase().includes(q)).sort((a, b) => M.cmp(a.name, b.name)).slice(0, 40)
+    out += field('item-q', 'Find an item', s.query, v => { s.query = v })
+    if (q === '') out += muted(items.length ? `What ${heroName(open)} buys most in pro games, or type an item's name.` : "Type an item's name.", 12)
+    out += `<div class="picklist">${items.map(it => `<div class="row line click" ${act(() => {
+      if (have.length < 6) vm.draftItems.set(open, [...have, it.id])
+      s.picking = 0
+      s.query = ''
+    })}>${itemIcon(it.id, 44)}<span class="grow pl4">${esc(it.name)}</span>${muted(num(it.cost), 12)}</div>`).join('')}</div>`
+    return `<div class="stack gap10">${out}</div>`
+  }
+  if (s.picking >= 1 && s.picking <= 3) {
+    out += heroPicker(s, [...enemies, ...allies, ...(vm.buildHero != null ? [vm.buildHero] : [])], h => {
+      if (s.picking === 1 && vm.draftEnemies.length < 5) vm.draftEnemies = [...vm.draftEnemies, h]
+      if (s.picking === 2 && vm.draftAllies.length < 4) vm.draftAllies = [...vm.draftAllies, h]
+      if (s.picking === 3) { vm.buildHero = h; vm.buildPos = 0 }
+      s.picking = 0
+    })
+    return `<div class="stack gap10">${out}</div>`
+  }
+  if (!hero) return `<div class="stack gap10">${out}</div>`
+
+  out += chipRow('Role', Object.entries(POSITIONS).map(([p, l]) => chip(l, pos === +p, () => { vm.buildPos = +p })).join(''))
+  if (enemies.length === 0) {
+    out += muted('Add the enemy heroes to get items against them.')
+  } else {
+    const needed = picks.filter(x => x.coveredBy == null)
+    const covered = picks.filter(x => x.coveredBy != null)
+    out += label('Against this enemy team', 'pt6')
+    if (needed.length === 0) out += muted(`Nothing in particular for ${posName(pos).toLowerCase()} against these heroes: follow the build below.`)
+    out += list(needed.map(x => itemPickCard(x, hero)))
+    if (covered.length) {
+      out += label('Your team has these', 'pt6') + muted('One of these per team is usually enough, and the ally named has it or usually builds it.', 12)
+      out += list(covered.map(x => itemPickCard(x, hero)))
+    }
+    out += muted(`From what each enemy hero does, and the items you've added to them: invisibility, illusions, healing, evasion, magic or physical damage, disables, escapes, BKB, Linken's and so on. Of the items for each, the ones bought on ${hero.name} more often in professional games come first.`, 11)
+  }
+  out += label('Build', 'pt6') + itemBuildCard(hero.id, pos)
+  out += neutralCard(hero.id, pos)
+  return `<div class="stack gap10">${out}</div>`
+}
+
+/** An item against the enemy team: what it answers, in whom, and how often professionals buy it on your hero. */
+function itemPickCard(x, hero) {
+  const covered = x.coveredBy != null
+  const sub = covered && x.has ? `${heroName(x.coveredBy)} has it`
+    : covered ? `${heroName(x.coveredBy)} usually builds it`
+    : x.proBuys > 0 ? `Bought in ${num(x.proBuys)} pro games on ${hero.name}`
+    : `Not usually bought on ${hero.name}`
+  let out = `<div class="row gap10">${itemIcon(x.item.id, 52, covered)}<div class="grow">${strong(x.item.name)}${muted(sub, 12)}</div>` +
+    (x.enemies.length > 1 ? `<span class="pill">vs ${x.enemies.length}</span>` : '') + '</div>'
+  out += list(x.why.map(([t, foes]) => `<div class="why"><span class="threat">${esc(THREATS[t][0])}</span> ${esc(`vs ${foes.join(', ')}: ${THREATS[t][1]}.`)}</div>`))
+  // Your hero can go invisible already, so the invisibility isn't the point of this item.
+  if (turnsInvisible(x.item) && heroThreats(hero).includes('INVIS')) out += muted(`${hero.name} can already go invisible: this is for what's above, not its invisibility.`, 12)
+  return card(out, `col gap6${covered ? ' dim' : ''}`)
 }
 
 // ----- comparing friends -----

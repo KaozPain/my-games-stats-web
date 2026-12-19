@@ -133,11 +133,21 @@ export const vm = {
   draftAllies: [],
   heroPositions: new Map(),
   heroPositionsLoading: false,
-  itemBuilds: new Map(),
+  /** Each hero's items, neutral items included, in this patch's professional games, kept for a day. */
+  heroItems: new Map(),
+  /** Each hero's items in recent professional games from OpenDota, for when this patch's can't be had. */
+  itemPopularity: new Map(),
+  /** The heroes whose items are being fetched. */
+  itemsLoading: new Set(),
+  /** The item builder's hero, and the position (1 to 5, 0 for its usual one) you play it in; the teams are the draft's. */
+  buildHero: null,
+  buildPos: 0,
+  /** The items you've seen on each hero in the item builder's teams, by hero: they change what it recommends. */
+  draftItems: new Map(),
 
   /** Your games in the period, newest first. */
   get games() {
-    return remember('games', [this.history, this.period], () => M.inPeriod(this.history, this.period))
+    return remember('games', [this.history, this.period, M.Patches.list], () => M.inPeriod(this.history, this.period))
   },
 
   get stored() { return this.records.size },
@@ -160,6 +170,8 @@ export const vm = {
     if (heroes) this.heroes = api.parseHeroes(heroes)
     const items = await db.meta('items')
     if (items) this.setItems(api.parseItems(items))
+    const patches = M.Patches.parse(await db.meta('patches'))
+    if (patches.length) M.Patches.list = patches
     if (id != null) {
       const peers = await db.meta('peers')
       if (peers) { this.peers = api.parsePeers(peers); this.peersLoaded = true }
@@ -192,7 +204,7 @@ export const vm = {
   rebuild() {
     if (this.me == null) return
     this.history = M.buildGames(this.records.values(), this.me)
-    this.teamCounts = M.teamCounts(this.history, M.since(this.period))
+    this.teamCounts = M.teamCounts(this.history, M.since(this.period), M.until(this.period))
     this.dataVersion++
   },
 
@@ -247,7 +259,7 @@ export const vm = {
     if (p === this.period) return
     this.period = p
     prefs.set('period', p)
-    this.teamCounts = M.teamCounts(this.history, M.since(p))
+    this.teamCounts = M.teamCounts(this.history, M.since(p), M.until(p))
     this.dataVersion++
     changed()
   },
@@ -288,12 +300,20 @@ export const vm = {
   /** Fetches the games you played since the last sync (the first time, all of them), and your profile and friends. */
   async refresh(force) {
     const id = this.me
-    if (id == null || this.syncing) return
+    if (id == null) {
+      // Heroes, items and patches don't need an account: hero pages and the item builder work without one.
+      bg(this.loadHeroes())
+      bg(this.loadItems())
+      bg(this.loadPatches())
+      return
+    }
+    if (this.syncing) return
     this.syncing = true
     this.syncError = null
     changed()
     bg(this.loadHeroes())
     bg(this.loadItems())
+    bg(this.loadPatches())
     bg(this.loadProfile(id))
     bg(this.loadPeers(id))
     bg(this.loadStats(id))
@@ -404,6 +424,19 @@ export const vm = {
     this.setItems(api.parseItems(o))
     await db.setMeta('items', o)
     await db.setMeta('itemsAt', now())
+  },
+
+  /** The patches and when each came out, again once a day. */
+  async loadPatches() {
+    if (now() - ((await db.meta('patchesAt')) ?? 0) < 86400) return
+    const a = await api.get('constants/patch')
+    const list = M.Patches.parse(a)
+    if (list.length === 0) return
+    M.Patches.list = list
+    this.teamCounts = M.teamCounts(this.history, M.since(this.period), M.until(this.period))
+    this.dataVersion++
+    await db.setMeta('patches', a)
+    await db.setMeta('patchesAt', now())
   },
 
   setItems(list) {
@@ -828,7 +861,7 @@ export const vm = {
 
   /**
    * The positions, 1 to 5, each hero is played in professional games: the ones that come with the page (or were kept)
-   * at once, then fresh ones from OpenDota once a week.
+   * at once, then this patch's from OpenDota, again once a week or when a new patch comes out.
    */
   async loadHeroPositions() {
     if (this.heroPositionsLoading) return
@@ -836,21 +869,23 @@ export const vm = {
     try {
       const kept = await db.meta('heroPos')
       const keptAt = (await db.meta('heroPosAt')) ?? 0
+      const samePatch = (await db.meta('heroPosPatch')) === M.Patches.dataName
       if (this.heroPositions.size === 0) {
         try {
           this.heroPositions = M.parseHeroPositions(kept ?? await (await fetch('hero_positions.json')).json())
           changed()
         } catch {}
       }
-      // OpenDota stops Explorer queries after about 15 seconds, and this one takes 5 to 10, so it's tried again.
-      if (kept == null || now() - keptAt >= 7 * 86400) {
+      // OpenDota stops Explorer queries after about 15 seconds, and this one can come close, so it's tried again.
+      if (kept == null || !samePatch || now() - keptAt >= 7 * 86400) {
         for (let attempt = 0; attempt < 3; attempt++) {
           let rows = null
-          try { rows = await api.explorer(M.HERO_POSITIONS_SQL) } catch {}
+          try { rows = await api.explorer(M.heroPositionsSql()) } catch {}
           if (rows?.length) {
             this.heroPositions = M.parseHeroPositions(rows)
             await db.setMeta('heroPos', rows)
             await db.setMeta('heroPosAt', now())
+            await db.setMeta('heroPosPatch', M.Patches.dataName)
             changed()
             break
           }
@@ -894,23 +929,61 @@ export const vm = {
     }
   },
 
-  /** Each hero's items in recent professional games, by phase, kept for a day. */
+  /** A hero's build in position `pos` (0 for any): this patch's when loaded, otherwise OpenDota's recent one. */
+  itemBuild(hero, pos = 0) {
+    const data = this.heroItems.get(hero)
+    if (data && data.games(0) > 0) return remember(`build:${hero}:${pos}`, [data, this.itemsByKey], () => data.build(pos, this.itemsByKey))
+    return this.itemPopularity.get(hero) ?? null
+  },
+
+  /** A hero's items and neutral items in this patch's professional games, kept from today and the same patch, or fetched again. */
   async loadItemBuild(hero) {
-    if (this.itemBuilds.has(hero)) return
-    this.itemBuilds.set(hero, null)
+    if (this.heroItems.has(hero) || this.itemsLoading.has(hero)) return
+    this.itemsLoading.add(hero)
+    changed()
+    try {
+      const samePatch = (await db.meta(`itemsPatch:${hero}`)) === M.Patches.dataName
+      const kept = samePatch ? await db.meta(`items:${hero}`) : null
+      const keptAt = (await db.meta(`itemsAt:${hero}`)) ?? 0
+      if (kept) { this.heroItems.set(hero, new M.HeroItems(kept)); changed() }
+      if (!kept || now() - keptAt >= 86400) {
+        // OpenDota sometimes stops an Explorer query that takes too long, so it's tried again once.
+        let rows = null
+        for (let attempt = 0; attempt < 2 && rows == null; attempt++) {
+          if (attempt > 0) await api.sleep(3000)
+          try { rows = await api.explorer(M.HeroItems.sql(hero)) } catch {}
+        }
+        if (rows) {
+          this.heroItems.set(hero, new M.HeroItems(rows))
+          await db.setMeta(`items:${hero}`, rows)
+          await db.setMeta(`itemsAt:${hero}`, now())
+          await db.setMeta(`itemsPatch:${hero}`, M.Patches.dataName)
+        }
+      }
+      if (!(this.heroItems.get(hero)?.games(0) > 0)) await this.loadItemPopularity(hero)
+    } finally {
+      this.itemsLoading.delete(hero)
+      changed()
+    }
+  },
+
+  async loadItemPopularity(hero) {
     const kept = await db.meta(`build:${hero}`)
     const keptAt = (await db.meta(`buildAt:${hero}`)) ?? 0
-    if (kept) { this.itemBuilds.set(hero, M.parseItemBuild(kept)); changed() }
+    if (kept) this.itemPopularity.set(hero, M.parseItemBuild(kept))
     if (kept && now() - keptAt < 86400) return
     try {
       const o = await api.get(`heroes/${hero}/itemPopularity`)
-      this.itemBuilds.set(hero, M.parseItemBuild(o))
+      this.itemPopularity.set(hero, M.parseItemBuild(o))
       await db.setMeta(`build:${hero}`, o)
       await db.setMeta(`buildAt:${hero}`, now())
-      changed()
-    } catch {
-      if (!kept) this.itemBuilds.delete(hero)
-    }
+    } catch {}
+  },
+
+  /** Opens the item builder for `hero` in its usual position, with the draft's teams. */
+  openItemBuilder(hero = this.buildHero) {
+    if (hero !== this.buildHero) { this.buildHero = hero; this.buildPos = 0 }
+    this.nav.open('items')
   },
 
   /** A hero's win rate against each other hero in pro games. */

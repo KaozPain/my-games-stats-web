@@ -145,9 +145,73 @@ export const OUTCOMES = { ALL: 'All', WON: 'Won', LOST: 'Lost' }
 
 export const withOutcome = (games, r) => (r === 'WON' ? games.filter(won) : r === 'LOST' ? games.filter(g => !won(g)) : games)
 
+// ----- patches -----
+
+/** The patches, oldest first: OpenDota's list once loaded, until then the ones up to 7.42 that came with the page. */
+export const Patches = {
+  list: [
+    ['7.30', 1629255201], ['7.31', 1645659974], ['7.32', 1661307392], ['7.33', 1682040176], ['7.34', 1691539875],
+    ['7.35', 1702570063], ['7.36', 1716441965], ['7.37', 1722497427], ['7.38', 1739972909], ['7.39', 1747956961],
+    ['7.40', 1765846240], ['7.41', 1774313459], ['7.42', 1795037287],
+  ].map(([name, start]) => ({ name, start })),
+
+  get current() { return this.list[this.list.length - 1] },
+  get previous() { return this.list[this.list.length - 2] ?? null },
+
+  /**
+   * When the figures from everyone else's games (positions, item builds) count from: this patch, or the last one as
+   * well while this one is under a week old and has had few games.
+   */
+  get dataStart() {
+    return now() - this.current.start < 7 * 86400 ? this.previous?.start ?? this.current.start : this.current.start
+  },
+
+  /** The patches `dataStart` covers, to say where figures are from: "7.42", or "7.41 and 7.42". */
+  get dataName() {
+    return this.dataStart === this.current.start ? this.current.name : `${this.previous?.name} and ${this.current.name}`
+  },
+
+  /** The patch a game started in; null before the first one known. */
+  of(start) {
+    let p = null
+    for (const x of this.list) if (x.start <= start) p = x
+    return p
+  },
+
+  /** OpenDota's constants/patch: [{name, date}], oldest first. */
+  parse(a) {
+    return (Array.isArray(a) ? a : [])
+      .map(o => ({ name: String(o.name), start: Math.floor(Date.parse(o.date) / 1000) }))
+      .filter(p => Number.isFinite(p.start))
+      .sort((x, y) => x.start - y.start)
+  },
+}
+
+/** Your record in each patch, newest first, for the patches you played in. */
+export function patchCounts(games) {
+  const groups = new Map()
+  for (const g of games) {
+    const p = Patches.of(g.start)
+    const l = groups.get(p) ?? []
+    l.push(g)
+    groups.set(p, l)
+  }
+  return [...groups].sort((a, b) => (b[0]?.start ?? 0) - (a[0]?.start ?? 0))
+    .map(([p, l]) => count(p ? `Patch ${p.name}` : 'Before 7.30', l))
+}
+
 // ----- periods -----
 
-export const PERIODS = { ALL: 'All time', SINCE_2022: 'Since 2022', YEAR: 'Last 12 months', THIS_YEAR: 'This year', MONTH: 'Last 30 days' }
+export const PERIOD_KEYS = ['ALL', 'SINCE_2022', 'YEAR', 'THIS_YEAR', 'MONTH', 'PATCH', 'LAST_PATCH']
+
+const FIXED_PERIODS = { ALL: 'All time', SINCE_2022: 'Since 2022', YEAR: 'Last 12 months', THIS_YEAR: 'This year', MONTH: 'Last 30 days', PATCH: 'This patch', LAST_PATCH: 'Last patch' }
+
+/** A period's name; the patches show theirs: "Patch 7.42". */
+export function periodLabel(p) {
+  if (p === 'PATCH') return `Patch ${Patches.current.name}`
+  if (p === 'LAST_PATCH' && Patches.previous) return `Patch ${Patches.previous.name}`
+  return FIXED_PERIODS[p] ?? p
+}
 
 /** The Unix time games count from; 0 for all time. */
 export function since(p) {
@@ -156,11 +220,21 @@ export function since(p) {
     case 'YEAR': return now() - 365 * 86400
     case 'THIS_YEAR': return Math.floor(new Date(new Date().getFullYear(), 0, 1).getTime() / 1000)
     case 'MONTH': return now() - 30 * 86400
+    case 'PATCH': return Patches.current.start
+    case 'LAST_PATCH': return Patches.previous?.start ?? 0
   }
   return 0
 }
 
-export const inPeriod = (games, p) => (p === 'ALL' ? games : ((s) => games.filter(g => g.start >= s))(since(p)))
+/** The Unix time games count until: the last patch ends when this one came out; the rest run to now. */
+export const until = p => (p === 'LAST_PATCH' ? Patches.current.start : Infinity)
+
+export function inPeriod(games, p) {
+  if (p === 'ALL') return games
+  const s = since(p)
+  const u = until(p)
+  return games.filter(g => g.start >= s && g.start < u)
+}
 
 // ----- seats and games -----
 
@@ -209,11 +283,11 @@ export function buildGames(records, me) {
 
 const toSeat = p => ({ slot: p.slot, hero: p.hero ?? 0, kills: p.kills ?? null, deaths: p.deaths ?? null, assists: p.assists ?? null })
 
-/** Each player's games on your team since `from`, with your wins and the last start time. */
-export function teamCounts(games, from) {
+/** Each player's games on your team from `from` until `to`, with your wins and the last start time. */
+export function teamCounts(games, from, to = Infinity) {
   const out = new Map()
   for (const g of games) {
-    if (g.start < from) continue
+    if (g.start < from || g.start >= to) continue
     const w = won(g)
     for (const [id, s] of g.others) {
       if (radiant(s) !== radiant(g.me)) continue
@@ -509,15 +583,15 @@ export function suggest(enemies, allies, data, candidates) {
   return out.sort((a, b) => b.score - a.score)
 }
 
-/**
- * The query for the positions each hero is played in, from the last four months or so of professional games OpenDota
- * has analysed, worked out the same way as `position` does for your games.
- */
-export const HERO_POSITIONS_SQL = `SELECT pm.hero_id, CASE WHEN pm.lane_role = 2 THEN 2 WHEN pm.is_roaming THEN 4
+/** A player's position in a professional game, 1 to 5, in SQL, worked out the same way as `position` does for your games. */
+const POS_SQL = `CASE WHEN pm.lane_role = 2 THEN 2 WHEN pm.is_roaming THEN 4
   WHEN pm.last_hits * 60.0 / greatest(m.duration, 60) >= 3 THEN CASE WHEN pm.lane_role = 3 THEN 3 ELSE 1 END
-  WHEN pm.lane_role = 1 THEN 5 ELSE 4 END AS pos, count(*) AS games
+  WHEN pm.lane_role = 1 THEN 5 ELSE 4 END`
+
+/** The query for the positions each hero is played in, from the professional games OpenDota has analysed this patch. */
+export const heroPositionsSql = () => `SELECT pm.hero_id, ${POS_SQL} AS pos, count(*) AS games
 FROM matches m JOIN player_matches pm ON pm.match_id = m.match_id
-WHERE m.match_id > (SELECT max(match_id) FROM matches) - 200000000 AND pm.lane_role BETWEEN 1 AND 4 GROUP BY 1, 2`.replace(/\s+/g, ' ')
+WHERE m.start_time >= ${Patches.dataStart} AND pm.lane_role BETWEEN 1 AND 4 GROUP BY 1, 2`.replace(/\s+/g, ' ')
 
 /** Each hero's positions, 1 to 5: the ones it's played in at least 15% of its games (and twice or more). */
 export function parseHeroPositions(rows) {
@@ -552,9 +626,111 @@ const PHASES = [
   ['late_game_items', 'Late game', '25 min on'],
 ]
 
-/** The items a hero buys in recent professional games, by phase: (item ID, times bought), most bought first. */
-export const parseItemBuild = o =>
-  PHASES.map(([key, label, window]) => ({
-    label, window,
-    items: Object.entries(o?.[key] ?? {}).map(([k, v]) => [+k, +v]).filter(([k]) => Number.isFinite(k)).sort((a, b) => b[1] - a[1]),
-  }))
+/**
+ * The items a hero buys in professional games, by phase (`phases`: label, window and [item ID, times bought], most
+ * bought first). With `patch`, they're from this patch's `games` with the hero in position `pos` (0 for any); without,
+ * OpenDota's own figures from recent professional games, any patch and position. `buys` counts every item, consumables too.
+ */
+const buildOf = (phases, extra = {}) => {
+  const buys = new Map()
+  for (const ph of phases) for (const [id, n] of ph.items) buys.set(id, (buys.get(id) ?? 0) + n)
+  return { phases, patch: false, games: 0, pos: 0, buys, ...extra }
+}
+
+/** OpenDota's heroes/{id}/itemPopularity, for when this patch's games can't be had. */
+export const parseItemBuild = o => buildOf(PHASES.map(([key, label, window]) => ({
+  label, window,
+  items: Object.entries(o?.[key] ?? {}).map(([k, v]) => [+k, +v]).filter(([k]) => Number.isFinite(k)).sort((a, b) => b[1] - a[1]),
+})))
+
+/** Whether an item is among the first six of any phase of a build: something that hero usually buys. */
+export const usually = (build, item) => build.phases.some(p => p.items.slice(0, 6).some(([id]) => id === item))
+
+/** OpenDota's kinds for items bought to build bigger ones. */
+const PARTS = new Set(['component', 'secret_shop'])
+
+/** A neutral item's or enchantment's name: Dota's, or for one OpenDota doesn't know yet, its key made readable. */
+const neutralName = (key, item) => item?.name ?? (s => s.charAt(0).toUpperCase() + s.slice(1))(key.replace(/^enhancement_/, '').replace(/_/g, ' '))
+
+/**
+ * A hero's items in the professional games OpenDota has analysed this patch, from the rows of `sql`: what it bought in
+ * each phase, its neutral items and enchantments in each tier, and its games, each by position. Rows of kind 0: item
+ * `item` bought in `n` games in phase `at` (0 to 3); kind 1: neutral `item` with enchantment `ench` picked `n` times by
+ * tier `at`, `w` of them in games won; kind 2: `n` games with a purchase log, `w` won. Each in position `pos`.
+ */
+export class HeroItems {
+  /** Fewer games than this in a position say too little, and all positions are used instead. */
+  static MIN_GAMES = 10
+
+  constructor(rows) {
+    this.rows = rows.map(r => ({ kind: +r.kind, pos: +r.pos, at: +r.at, item: r.item ?? null, ench: r.ench ?? null, n: +(r.n ?? 0), w: +(r.w ?? 0) }))
+  }
+
+  inPos(pos) { return this.rows.filter(r => pos === 0 || r.pos === pos) }
+
+  /** The games with a purchase log in position `pos`, or in any for 0. */
+  games(pos) { return this.inPos(pos).filter(r => r.kind === 2).reduce((t, r) => t + r.n, 0) }
+
+  /** The position figures for `pos` come from: `pos` itself when it has enough games, otherwise all of them (0). */
+  posFor(pos) { return pos !== 0 && this.games(pos) >= HeroItems.MIN_GAMES ? pos : 0 }
+
+  /**
+   * The build in position `pos` (or the closest, see `posFor`): after the starting items, consumables are left out, and
+   * from the mid game on, items under 1000 gold and components under 1500 as well.
+   */
+  build(pos, itemsByKey) {
+    const p = this.posFor(pos)
+    const bought = this.inPos(p).filter(r => r.kind === 0).map(r => [r.at, itemsByKey.get(r.item), r.n]).filter(b => b[1])
+    const phases = PHASES.map(([, label, window], i) => {
+      const counts = new Map()
+      for (const [at, item, n] of bought) {
+        if (at !== i) continue
+        if (i > 0 && item.qual?.startsWith('consumable')) continue
+        if (i >= 2 && (item.cost < 1000 || (PARTS.has(item.qual) && item.cost < 1500))) continue
+        counts.set(item.id, (counts.get(item.id) ?? 0) + n)
+      }
+      return { label, window, items: [...counts].sort((a, b) => b[1] - a[1]) }
+    })
+    const b = buildOf(phases, { patch: true, games: this.games(p), pos: p })
+    b.buys = new Map()
+    for (const [, item, n] of bought) b.buys.set(item.id, (b.buys.get(item.id) ?? 0) + n)
+    return b
+  }
+
+  /** The neutral items in each tier, 1 to 5, in position `pos` (or the closest): an artifact in its own tier, an enchantment in the tier it was picked in. */
+  neutrals(pos, itemsByKey) {
+    const picks = this.inPos(this.posFor(pos)).filter(r => r.kind === 1)
+    const ranked = pairs => {
+      const m = new Map()
+      for (const [key, r] of pairs) {
+        const x = m.get(key) ?? { key, item: itemsByKey.get(key) ?? null, n: 0, w: 0 }
+        x.n += r.n
+        x.w += r.w
+        m.set(key, x)
+      }
+      return [...m.values()].map(x => ({ ...x, name: neutralName(x.key, x.item) })).sort((a, b) => b.n - a.n)
+    }
+    return [1, 2, 3, 4, 5].map(t => ({
+      tier: t,
+      artifacts: ranked(picks.filter(r => r.item && (itemsByKey.get(r.item)?.tier ?? r.at) === t).map(r => [r.item, r])),
+      enchantments: ranked(picks.filter(r => r.ench && r.at === t).map(r => [r.ench, r])),
+    })).filter(t => t.artifacts.length || t.enchantments.length)
+  }
+
+  /**
+   * The query for a hero's items in this patch's analysed professional games: each item and the games it was bought in,
+   * by position and phase; each neutral item and enchantment and the times picked and won, by position and tier; and
+   * the games, by position. Neutral tiers come from when they were picked: 1 to 15 min, 2 to 25, 3 to 35, 4 to 60, then 5.
+   */
+  static sql(h) {
+    return `WITH g AS (SELECT pm.match_id, pm.purchase_log, pm.neutral_item_history, ((pm.player_slot < 128) = m.radiant_win)::int AS won,
+      ${POS_SQL} AS pos FROM matches m JOIN player_matches pm ON pm.match_id = m.match_id
+      WHERE m.start_time >= ${Patches.dataStart} AND pm.hero_id = ${h})
+    SELECT 0 AS kind, pos, CASE WHEN (p->>'time')::int < 0 THEN 0 WHEN (p->>'time')::int < 600 THEN 1 WHEN (p->>'time')::int < 1500 THEN 2 ELSE 3 END AS at,
+      p->>'key' AS item, NULL AS ench, count(DISTINCT match_id) AS n, 0 AS w FROM g, unnest(g.purchase_log) AS p GROUP BY 2, 3, 4
+    UNION ALL SELECT 1, pos, CASE WHEN (e->>'time')::int < 900 THEN 1 WHEN (e->>'time')::int < 1500 THEN 2 WHEN (e->>'time')::int < 2100 THEN 3
+      WHEN (e->>'time')::int < 3600 THEN 4 ELSE 5 END, e->>'item_neutral', e->>'item_neutral_enhancement', count(*), sum(won)
+      FROM g, unnest(g.neutral_item_history) AS e GROUP BY 2, 3, 4, 5
+    UNION ALL SELECT 2, pos, 0, NULL, NULL, count(purchase_log), sum(won) FROM g GROUP BY 2`.replace(/\s+/g, ' ')
+  }
+}
