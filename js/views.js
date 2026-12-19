@@ -821,29 +821,75 @@ const mx = x => (((x - 64) * 300) / 128).toFixed(1)
 const my = y => (((192 - y) * 300) / 128).toFixed(1)
 const pts = list => list.map(([x, y]) => `${mx(x)},${my(y)}`).join(' ')
 
-/** The map at a moment: lanes and river, buildings standing (faded once fallen), wards up and where fights' heroes died. */
-function replayMap(f) {
+/** The icons on the replay's map, drawn around 0,0, about 12 across: each thing's shape, in `fill`, outlined in `stroke`. */
+const ICONS = {
+  // An eye: observer wards yellow with a round pupil, sentries blue with a slit.
+  obs: (fill, stroke) => `<path d="M-6.5 0Q0 -6 6.5 0Q0 6 -6.5 0Z" fill="${fill}" stroke="${stroke}" stroke-width="1.3"/><circle r="2.1" fill="#20253a"/>`,
+  sen: (fill, stroke) => `<path d="M-6.5 0Q0 -6 6.5 0Q0 6 -6.5 0Z" fill="${fill}" stroke="${stroke}" stroke-width="1.3"/><rect x="-0.9" y="-2.6" width="1.8" height="5.2" rx="0.9" fill="#20253a"/>`,
+  // A tower with battlements, a barracks' roof, the Ancient's crystal.
+  tower: (fill, stroke) => `<path d="M-3.5 4.5V-1.5H-4.5V-5H-2.5V-3.5H-1V-5H1V-3.5H2.5V-5H4.5V-1.5H3.5V4.5Z" fill="${fill}" stroke="${stroke}" stroke-width="1"/>`,
+  rax: (fill, stroke) => `<path d="M-4.5 4V-0.5L0 -4.5L4.5 -0.5V4Z" fill="${fill}" stroke="${stroke}" stroke-width="1"/>`,
+  ancient: (fill, stroke) => `<path d="M0 -7.5L5.5 0L0 7.5L-5.5 0Z" fill="${fill}" stroke="${stroke}" stroke-width="1.2"/><path d="M0 -3.5L2.5 0L0 3.5L-2.5 0Z" fill="#20253a" fill-opacity="0.45"/>`,
+  // A skull where a hero died.
+  death: (fill, stroke) => `<circle cy="-1.2" r="4.3" fill="${fill}" stroke="${stroke}" stroke-width="0.8"/><rect x="-2.6" y="1.8" width="5.2" height="2.8" rx="0.8" fill="${fill}"/><circle cx="-1.6" cy="-1.2" r="1.1" fill="#20253a"/><circle cx="1.6" cy="-1.2" r="1.1" fill="#20253a"/>`,
+}
+
+const icon = (kind, x, y, fill, stroke = 'none', extra = '') => `<g transform="translate(${x} ${y})"${extra}>${ICONS[kind](fill, stroke)}</g>`
+
+/** An icon on its own, for the chips that show or hide each thing. */
+const iconSvg = (kind, fill, stroke = 'none') => `<svg class="ricon" viewBox="-8 -8 16 16" aria-hidden="true">${ICONS[kind](fill, stroke)}</svg>`
+
+/** What the replay's map shows, all at first; each can be hidden. */
+const LAYERS = { Radiant: true, Dire: true, obs: true, sen: true, buildings: true, deaths: true }
+
+/**
+ * The map at a moment: lanes and river, buildings standing (faded once fallen), wards up and where fights' heroes
+ * died, each as its own icon, only the sides and kinds `show` has on.
+ */
+function replayMap(f, show) {
   const lane = p => `<polyline points="${pts(p)}" fill="none" stroke="rgba(192,202,245,0.13)" stroke-width="7" stroke-linejoin="round"/>`
   let svg = `<rect width="300" height="300" rx="12" fill="#20253a"/>` +
     `<polyline points="${pts([[64, 166], [128, 128], [192, 90]])}" fill="none" stroke="rgba(122,162,247,0.22)" stroke-width="16"/>` +
     lane([[84, 84], [78, 176], [172, 178]]) + lane([[172, 172], [178, 80], [84, 78]]) + lane([[86, 86], [170, 170]]) +
     `<circle cx="${mx(81)}" cy="${my(81)}" r="30" fill="var(--radiant)" fill-opacity="0.10"/><circle cx="${mx(175)}" cy="${my(175)}" r="30" fill="var(--dire)" fill-opacity="0.10"/>`
-  for (const b of f.buildings) {
-    const c = sideColor(b.team)
-    const [x, y] = [mx(b.at[0]), my(b.at[1])]
-    const style = b.up ? `fill="${c}"` : `fill="none" stroke="${c}" stroke-opacity="0.35"`
-    if (b.kind === 'ancient') svg += `<circle cx="${x}" cy="${y}" r="7" ${style}/>`
-    else if (b.kind === 'rax') svg += `<rect x="${x - 2.5}" y="${y - 4}" width="5" height="8" rx="1" ${style}/>`
-    else svg += `<rect x="${x - 3.5}" y="${y - 3.5}" width="7" height="7" rx="1.5" ${style}/>`
+  if (show.buildings) {
+    for (const b of f.buildings) {
+      if (!show[b.team]) continue
+      const c = sideColor(b.team)
+      svg += b.up ? icon(b.kind, mx(b.at[0]), my(b.at[1]), c, '#20253a') : icon(b.kind, mx(b.at[0]), my(b.at[1]), 'none', c, ' opacity="0.35"')
+    }
   }
   for (const w of f.wards) {
-    svg += `<circle cx="${mx(w.x)}" cy="${my(w.y)}" r="4" fill="${w.kind === 'obs' ? C.yellow : C.accent}" stroke="${sideColor(w.side)}" stroke-width="1.5"/>`
+    if (!show[w.side] || !show[w.kind]) continue
+    svg += icon(w.kind, mx(w.x), my(w.y), w.kind === 'obs' ? C.yellow : C.accent, sideColor(w.side))
   }
-  for (const d of f.deathSpots) {
-    const [x, y] = [+mx(d.x), +my(d.y)]
-    svg += `<path d="M${x - 4} ${y - 4}L${x + 4} ${y + 4}M${x + 4} ${y - 4}L${x - 4} ${y + 4}" stroke="${sideColor(d.side)}" stroke-width="2.5" stroke-linecap="round"/>`
+  if (show.deaths) {
+    for (const d of f.deathSpots) {
+      if (d.side && !show[d.side]) continue
+      svg += icon('death', mx(d.x), my(d.y), sideColor(d.side), '#20253a')
+    }
   }
   return `<svg class="rmap" viewBox="0 0 300 300" role="img" aria-label="The map at this moment">${svg}</svg>`
+}
+
+/** Chips that wrap onto more lines rather than scroll. */
+const wrapRow = inner => `<div class="chiprow wrap">${inner}</div>`
+
+/** A chip with an icon, on while what it names shows on the map. */
+const layerChip = (iconHtml, text, on, fn) => `<span class="chip${on ? ' on' : ''}" ${act(fn)}>${iconHtml}${esc(text)}</span>`
+
+/** The chips that show or hide each side and each kind of thing on the map; your side is "Your team" when you played. */
+function layerChips(m, show) {
+  const mine = m.players.find(p => p.id != null && p.id === vm.me)
+  const side = name => (!mine ? name : (name === 'Radiant') === radiant(mine) ? `Your team (${name})` : `Enemies (${name})`)
+  const flip = k => () => { show[k] = !show[k] }
+  const dot = c => `<span class="dot" style="background:${c}"></span>`
+  return wrapRow(layerChip(dot('var(--radiant)'), side('Radiant'), show.Radiant, flip('Radiant')) + layerChip(dot('var(--dire)'), side('Dire'), show.Dire, flip('Dire'))) +
+    wrapRow(
+      layerChip(iconSvg('obs', C.yellow), 'Observer wards', show.obs, flip('obs')) +
+      layerChip(iconSvg('sen', C.accent), 'Sentry wards', show.sen, flip('sen')) +
+      layerChip(iconSvg('tower', C.fg), 'Buildings', show.buildings, flip('buildings')) +
+      layerChip(iconSvg('death', C.fg), 'Deaths in fights', show.deaths, flip('deaths')))
 }
 
 /**
@@ -866,8 +912,10 @@ function replayView(m, s) {
       if (s.playing) startPlaying(m, s)
     })}<span class="grow"></span>${[10, 30, 60].map(x => chip(`${x}×`, s.speed === x, () => { s.speed = x })).join('')}</div>`,
     'col gap8 replay-bar')
-  out += replayMap(f)
-  out += muted("Towers, barracks and Ancients (faded once destroyed), wards up (yellow observer, blue sentry, ringed in their side's colour) and ✕ where heroes died in fights. OpenDota doesn't record where heroes walked, so heroes aren't on the map.", 11)
+  s.layers ??= { ...LAYERS }
+  out += replayMap(f, s.layers)
+  out += layerChips(m, s.layers)
+  out += muted("Tap to show or hide. Towers, barracks and Ancients fade once destroyed; wards are ringed in their side's colour, and a skull marks where a hero died in a fight. OpenDota doesn't record where heroes walked, so heroes aren't on the map.", 11)
   for (const side of ['Radiant', 'Dire']) {
     const rows = f.players.filter(p => (side === 'Radiant') === (p.slot < 128)).map(p => {
       const status = p.dead ? `<span class="fg12" style="color:${C.red}">${p.respawn != null ? `dead · back in ${p.respawn}s` : 'dead'}</span>` : ''

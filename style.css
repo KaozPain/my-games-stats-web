@@ -345,3 +345,6 @@ a { color: inherit; text-decoration: none; }
 .rmap { width: 100%; max-width: 420px; align-self: center; aspect-ratio: 1; display: block; }
 .dead { filter: grayscale(1); opacity: 0.45; display: inline-flex; }
 .replay-bar input[type=range] { width: 100%; accent-color: var(--accent); margin: 0; }
+.ricon { width: 16px; height: 16px; vertical-align: -3px; margin-right: 5px; }
+.chip .dot { display: inline-block; margin-right: 6px; vertical-align: 1px; }
+.chiprow.wrap { flex-wrap: wrap; overflow: visible; }
