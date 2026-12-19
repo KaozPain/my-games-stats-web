@@ -1,6 +1,7 @@
 // Every screen, as HTML: a port of the Android app's Compose screens.
 
-import { analyse, joinAnd, who } from './analysis.js'
+import { analyse, details, joinAnd, said, who } from './analysis.js'
+import { lang, setLang, t } from './i18n.js'
 import { frameAt, playback } from './replay.js'
 import { FN_ACCOUNT_TYPES, FN_INPUTS, FN_KEY_URL } from './api.js'
 import { heroThreats, recommendItems, THREATS, trackable, turnsInvisible } from './items.js'
@@ -201,7 +202,8 @@ function settingsScreen() {
           if (s.confirmRefetch) { s.confirmRefetch = false; vm.refetchAll() } else s.confirmRefetch = true
         })))
   }
-  return `<div class="stack gap12">${section('Dota 2 account', account)}${section('Fortnite account', fortniteForm())}${section('Lists', lists)}${section('Page', app)}${stored}` +
+  const language = chipRow(null, chip('English', lang === 'en', () => setLang('en')) + chip('Español', lang === 'es', () => setLang('es')))
+  return `<div class="stack gap12">${section('Language', language)}${section('Dota 2 account', account)}${section('Fortnite account', fortniteForm())}${section('Lists', lists)}${section('Page', app)}${stored}` +
     muted('My Games Stats · Dota data from OpenDota, Fortnite data from fortnite-api.com. Everything is kept in this browser only.', 12) + '</div>'
 }
 
@@ -681,9 +683,9 @@ function comboRow(c, ids) {
 // ----- one game, all ten players -----
 
 /** What to call a player in a game: You, their name, or Anonymous for private match data. */
-const playerName = p => (p.id != null && p.id === vm.me ? 'You' : p.name ?? (p.id == null ? 'Anonymous' : `ID ${p.id}`))
+const playerName = p => (p.id != null && p.id === vm.me ? t('You') : p.name ?? (p.id == null ? t('Anonymous') : `ID ${p.id}`))
 
-const ordinal = n => `${n}${n % 100 >= 11 && n % 100 <= 13 ? 'th' : ['th', 'st', 'nd', 'rd'][n % 10] ?? 'th'}`
+const ordinal = n => (lang === 'es' ? `${n}.º` : `${n}${n % 100 >= 11 && n % 100 <= 13 ? 'th' : ['th', 'st', 'nd', 'rd'][n % 10] ?? 'th'}`)
 
 const capital = t => t.charAt(0).toUpperCase() + t.slice(1)
 
@@ -964,18 +966,21 @@ function analysisView(m, a, s) {
   const me = a.ranked.find(r => r.isMe)
   const teamLine = team => {
     const rs = a.ranked.filter(r => r.side === team)
-    return `On ${team}, ${rs[0].who === 'You' ? 'you were' : `${rs[0].who} (${rs[0].hero}) was`} the best and ${rs[4].who === 'You' ? 'you' : `${rs[4].who} (${rs[4].hero})`} the weakest.`
+    const one = r => `${r.who} (${r.hero})`
+    if (rs[0].isMe) return t('On {0}, you were the best and {1} the weakest.', [team, one(rs[4])])
+    if (rs[4].isMe) return t('On {0}, {1} was the best and you the weakest.', [team, one(rs[0])])
+    return t('On {0}, {1} was the best and {2} the weakest.', [team, one(rs[0]), one(rs[4])])
   }
   let text = `<p>${esc(a.story)}</p>` +
-    `<p><b class="c-best">Best player:</b> ${esc(`${who(best)} ${best.text}.`)}</p>` +
-    `<p><b class="c-worst">Roughest game:</b> ${esc(`${who(worst)} ${worst.text}.`)}</p>` +
+    `<p><b class="c-best">Best player:</b> ${esc(t('{0} {1}.', [who(best), best.text]))}</p>` +
+    `<p><b class="c-worst">Roughest game:</b> ${esc(t('{0} {1}.', [who(worst), worst.text]))}</p>` +
     `<p>${esc(`${teamLine(m.radiantWin ? 'Radiant' : 'Dire')} ${teamLine(m.radiantWin ? 'Dire' : 'Radiant')}`)}</p>`
   if (me) {
-    const tops = me.good.slice(0, 3).map(x => x[1])
-    const lows = me.bad.slice(0, 3).map(x => x[1])
-    text += `<p><b class="c-you">You:</b> ${esc(`${ordinal(me.rank)} of 10 and ${ordinal(me.teamRank)} on ${me.side}, on ${me.hero} as ${posName(me.pos).toLowerCase()}, grade ${me.grade} (${me.score}/100).`)}` +
-      (tops.length ? ` ${esc(`You ${joinAnd(tops)}.`)}` : '') +
-      (lows.length ? ` ${esc(`To work on: you ${joinAnd(lows)}.`)}` : tops.length ? '' : ' Nothing stood out either way.') + '</p>'
+    const tops = me.good.slice(0, 3).map(x => said(x, true))
+    const lows = me.bad.slice(0, 3).map(x => said(x, true))
+    text += `<p><b class="c-you">You:</b> ${esc(t('{0} of 10 and {1} on {2}, on {3} as {4}, grade {5} ({6}/100).', [ordinal(me.rank), ordinal(me.teamRank), me.side, me.hero, posName(me.pos).toLowerCase(), me.grade, me.score]))}` +
+      (tops.length ? ` ${esc(t('You {0}.', [joinAnd(tops)]))}` : '') +
+      (lows.length ? ` ${esc(t('To work on: you {0}.', [joinAnd(lows)]))}` : tops.length ? '' : ` ${esc(t('Nothing stood out either way.'))}`) + '</p>'
   }
   let out = card(label('What happened') + `<div class="prose">${text}</div>`, 'col gap8')
   out += label('Best to worst', 'pt6')
@@ -985,11 +990,35 @@ function analysisView(m, a, s) {
       `<div class="row gap6"><span class="dot ${tint}"></span>${strong(r.who, 'fg14')}</div>${muted(`${r.hero} · ${posName(r.pos)} · ${r.p.kills}/${r.p.deaths}/${r.p.assists}`, 12, 'ellipsis')}</div>` +
       `<div class="col center gap2">${gradeBadge(r.grade, true)}<span class="muted fg11">${r.score}</span></div></div>` +
       `<span class="meter wide"><span class="g${r.grade}" style="width:${r.score}%"></span></span>` +
-      `<div class="fg13 readable">${esc(capital(r.text))}.</div>`, `col gap8${r.isMe ? ' me' : ''}`)
+      `<div class="fg13 readable">${esc(capital(r.text))}.</div>` + playerDetails(m, r.p, s), `col gap8${r.isMe ? ' me' : ''}`)
   }))
   out += muted('How it\'s rated: a score out of 100 from how each player did on their hero against everyone else on it (OpenDota\'s benchmarks: GPM, XPM, last hits, damage), their share of their team\'s kills, how often they died, their share of the team\'s hero damage, and tower damage for cores or healing, wards and stuns for supports. Winners get 4 points more. ' +
     (a.parsed ? "Roles are OpenDota's estimate from the replay, weighing the whole team's lanes and farm, so a lane swap or a support in mid is rated in the role they played." : "OpenDota hasn't analysed this game, so roles are guessed from net worth on each team, and lanes and wards don't count."), 11)
   return out
+}
+
+/** A hero's ID by its name in Dota's files (npc_dota_hero_ and all), worked out again when the heroes change. */
+let heroKeys = { heroes: null, ids: new Map() }
+function heroIdOf(key) {
+  if (heroKeys.heroes !== vm.heroes) heroKeys = { heroes: vm.heroes, ids: new Map([...vm.heroes.values()].map(h => [`npc_dota_hero_${h.key}`, h.id])) }
+  return heroKeys.ids.get(key) ?? null
+}
+
+/**
+ * A player's details under their place in the analysis, opened one at a time: who they killed and died to most,
+ * wards, sentries, smokes and dust bought, wards placed and destroyed, stacks, runes, Roshans, fights, time dead and
+ * key items, as far as OpenDota knows them.
+ */
+function playerDetails(m, p, s) {
+  const open = s.details === p.slot
+  let out = `<span class="sublink" ${act(() => { s.details = open ? null : p.slot })}>${esc(open ? 'Hide details' : 'Details ›')}</span>`
+  if (!open) return out
+  const rows = details(m.raw?.players?.find(x => x.player_slot === p.slot), m.duration, {
+    heroName, heroId: heroIdOf, item: key => vm.itemsByKey.get(key),
+  })
+  if (rows.length === 0) return out + muted("OpenDota has nothing more on this player in this game.", 12)
+  return out + `<div class="col gap4 details">${rows.map(([l, v]) => `<div class="row gap10 top"><span class="muted fg12 dl">${esc(l)}</span><span class="fg12 dv">${esc(v)}</span></div>`).join('')}</div>` +
+    (m.parsed ? '' : muted("OpenDota hasn't analysed this game, so wards, items bought and more aren't known yet.", 11))
 }
 
 /** Radiant's lead each minute as bars: green above the line while Radiant is ahead, red below while Dire is. */

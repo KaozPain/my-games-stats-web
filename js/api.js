@@ -1,5 +1,6 @@
 // OpenDota's free public API, and fortnite-api.com. Both answer requests from a browser, so the page needs no server.
 
+import { lang } from './i18n.js'
 import { matchPosition, rankName } from './model.js'
 
 export class ApiError extends Error {}
@@ -264,7 +265,7 @@ export function parseFortnite(json) {
 
 /** Today's item shop; it needs no key, and changes every day at 00:00 UTC. */
 export async function fortniteShop() {
-  const r = await fetch('https://fortnite-api.com/v2/shop?language=en', { headers: { Accept: 'application/json' } })
+  const r = await fetch(`https://fortnite-api.com/v2/shop?language=${lang}`, { headers: { Accept: 'application/json' } })
   if (!r.ok) throw new ApiError(`fortnite-api.com answered ${r.status}`)
   return r.json()
 }

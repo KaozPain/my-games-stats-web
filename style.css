@@ -348,3 +348,6 @@ a { color: inherit; text-decoration: none; }
 .ricon { width: 16px; height: 16px; vertical-align: -3px; margin-right: 5px; }
 .chip .dot { display: inline-block; margin-right: 6px; vertical-align: 1px; }
 .chiprow.wrap { flex-wrap: wrap; overflow: visible; }
+.details { padding: 4px 0 2px; border-top: 1px solid var(--line); }
+.details .dl { flex: 0 0 42%; }
+.details .dv { flex: 1; min-width: 0; text-align: right; overflow-wrap: anywhere; }

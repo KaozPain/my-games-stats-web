@@ -1,5 +1,6 @@
 // The page: which screen is open (in the address, so Back works), drawing it, and passing on clicks and typing.
 
+import { lang, tr, translated } from './i18n.js'
 import morphdom from './morphdom.js'
 import { onChange, vm } from './state.js'
 import { clearEffects, clearHandlers, handler, runEffects } from './ui.js'
@@ -91,7 +92,8 @@ function draw() {
   const deep = route.name !== 'games' || vm.picking
   const gear = ['games', 'dota', 'fortnite'].includes(route.name)
   const name = title(route)
-  document.title = route.name === 'games' ? 'My Games Stats' : `${name} · My Games Stats`
+  document.title = route.name === 'games' ? tr('My Games Stats') : `${tr(name)} · ${tr('My Games Stats')}`
+  document.documentElement.lang = lang
   const html = `<div id="app">
     <header class="bar">
       ${deep ? '<button class="icon back" data-back aria-label="Back">‹</button>' : '<span class="w8"></span>'}
@@ -100,7 +102,8 @@ function draw() {
     </header>
     <main>${screen(route)}</main>
   </div>`
-  morphdom(root, html, {
+  // In Spanish, the page's text is translated as it's drawn.
+  morphdom(root, translated(html), {
     // A field being typed in keeps what's typed, even when its value on the page lags a keystroke behind.
     onBeforeElUpdated(from, to) {
       if (from === document.activeElement && from.tagName === 'INPUT') to.value = from.value
