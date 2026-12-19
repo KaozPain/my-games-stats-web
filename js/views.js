@@ -126,7 +126,7 @@ export function screen(route) {
     case 'setup': return setupScreen()
     case 'dota': return vm.me == null ? setupScreen() : homeScreen()
     case 'friends': return friendsScreen(route.ids)
-    case 'match': return matchScreen(route.id, route.tab)
+    case 'match': return matchScreen(route.id, route.tab, route.at)
     case 'hero': return heroScreen(route.id)
     case 'combo': return comboSearchScreen()
     case 'compare': return compareScreen()
@@ -690,9 +690,9 @@ const capital = t => t.charAt(0).toUpperCase() + t.slice(1)
 /** A grade as a small coloured badge: S and A green to blue, B yellow, C orange, D red. */
 const gradeBadge = (g, big = false) => `<span class="grade g${g}${big ? ' big' : ''}">${g}</span>`
 
-function matchScreen(id, tab = 0) {
+function matchScreen(id, tab = 0, at = 0) {
   effect(`match:${id}`, () => vm.openMatch(id))
-  const s = st(`match:${id}`, { opened: null, benched: null, graph: 0, tab, t: 0, speed: 30, playing: false, timer: null })
+  const s = st(`match:${id}`, { opened: null, benched: null, graph: 0, tab, t: at, speed: 30, playing: false, timer: null })
   const m = vm.match?.id === id ? vm.match : null
   if (!m) return `<div class="stack">${muted(vm.matchError ?? 'Loading the game…')}</div>`
   const a = analyse(m, { name: playerName, heroName, me: vm.me })
