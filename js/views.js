@@ -2,7 +2,8 @@
 
 import { analyse, details, joinAnd, said, who } from './analysis.js'
 import { lang, setLang, t } from './i18n.js'
-import { frameAt, playback } from './replay.js'
+import { mapPicture } from './minimap.js'
+import { frameAt, playback, playerAt } from './replay.js'
 import { FN_ACCOUNT_TYPES, FN_INPUTS, FN_KEY_URL } from './api.js'
 import { heroThreats, recommendItems, THREATS, trackable, turnsInvisible } from './items.js'
 import * as M from './model.js'
@@ -742,7 +743,7 @@ function matchScreen(id, tab = 0, at = 0) {
     const nw = players.reduce((t, p) => t + p.netWorth, 0)
     let rows = `<div class="team-head ${team.toLowerCase()}"><span class="strong">${team}</span>${won ? '<span class="sb-won">WON</span>' : ''}<span class="grow"></span>` +
       `<span class="muted fg12">${players.reduce((t, p) => t + p.kills, 0)} kills · ${short(nw)} net worth</span></div>`
-    for (const p of players) rows += playerRow(p, byPlayer.get(p), s)
+    for (const p of players) rows += playerRow(m, p, byPlayer.get(p), s)
     out += `<div class="team ${team.toLowerCase()}">${rows}</div>`
   }
   out += extLink('Open the full game on OpenDota', `https://www.opendota.com/matches/${m.id}`)
@@ -789,8 +790,12 @@ function highlightsView(m, s) {
   if (pb.highlights.length === 0) return muted('Nothing stood out in this game.')
   const rows = pb.highlights.map(h => {
     const p = h.slot != null ? pb.players.find(x => x.player_slot === h.slot) : null
-    return card(`<div class="row gap10"><span class="mono fg13 w40">${M.clock(h.time)}</span><span class="dot" style="background:${sideColor(h.side)}"></span>` +
-      `${p ? heroImg(p.hero_id, 40) : ''}<div class="grow fg14${h.big ? ' strong' : ''}">${esc(h.text)}</div><span class="more">▶</span></div>`, '', () => {
+    // Who fell, as small portraits ringed in their side's colour, and what else there is to know.
+    const victims = h.victims.map(v => pb.players.find(x => x.player_slot === v)).filter(Boolean)
+    return card(`<div class="row gap10 top"><span class="mono fg13 w40">${M.clock(h.time)}</span><span class="dot mt6" style="background:${sideColor(h.side)}"></span>` +
+      `${p ? heroImg(p.hero_id, 40) : ''}<div class="grow col gap4"><div class="fg14${h.big ? ' strong' : ''}">${esc(h.text)}</div>` +
+      (victims.length ? `<div class="row gap4 wrap">${victims.map(v => heroImg(v.hero_id, 32, sideColor(v.player_slot < 128 ? 'Radiant' : 'Dire'))).join('')}</div>` : '') +
+      h.lines.map(l => muted(l, 12)).join('') + `</div><span class="more">▶</span></div>`, '', () => {
       s.tab = 3
       s.t = Math.max(0, h.time - 10)
       s.playing = true
@@ -841,57 +846,102 @@ const icon = (kind, x, y, fill, stroke = 'none', extra = '') => `<g transform="t
 /** An icon on its own, for the chips that show or hide each thing. */
 const iconSvg = (kind, fill, stroke = 'none') => `<svg class="ricon" viewBox="-8 -8 16 16" aria-hidden="true">${ICONS[kind](fill, stroke)}</svg>`
 
-/** What the replay's map shows, all at first; each can be hidden. */
-const LAYERS = { Radiant: true, Dire: true, obs: true, sen: true, buildings: true, deaths: true }
+/** What the replay's map shows at first: both sides, everything, no hero followed. */
+const LAYERS = { side: 'both', heroes: true, obs: true, sen: true, buildings: true, deaths: true, focus: null }
+
+/** Whether something of `side` shows with the map's side choice. */
+const sideShown = (show, side) => show.side === 'both' || !side || show.side === side
 
 /**
- * The map at a moment: lanes and river, buildings standing (faded once fallen), wards up and where fights' heroes
- * died, each as its own icon, only the sides and kinds `show` has on.
+ * The map at a moment: lanes and river, buildings standing (faded once fallen), wards up, where fights' heroes died
+ * and where heroes were last seen, each as its own icon, only as `show` picks. With a hero followed, only their wards,
+ * deaths and last place show, over where they spent the laning phase.
  */
-function replayMap(f, show) {
-  const lane = p => `<polyline points="${pts(p)}" fill="none" stroke="rgba(192,202,245,0.13)" stroke-width="7" stroke-linejoin="round"/>`
-  let svg = `<rect width="300" height="300" rx="12" fill="#20253a"/>` +
-    `<polyline points="${pts([[64, 166], [128, 128], [192, 90]])}" fill="none" stroke="rgba(122,162,247,0.22)" stroke-width="16"/>` +
-    lane([[84, 84], [78, 176], [172, 178]]) + lane([[172, 172], [178, 80], [84, 78]]) + lane([[86, 86], [170, 170]]) +
-    `<circle cx="${mx(81)}" cy="${my(81)}" r="30" fill="var(--radiant)" fill-opacity="0.10"/><circle cx="${mx(175)}" cy="${my(175)}" r="30" fill="var(--dire)" fill-opacity="0.10"/>`
+function replayMap(f, pb, show) {
+  const mine = x => show.focus == null || x.slot === show.focus
+  // The drawn map (ground, forest, river, lanes, bases), then everything on it.
+  let svg = `<defs><clipPath id="hclip"><circle r="9"/></clipPath></defs><image href="${mapPicture()}" width="300" height="300"/>`
+  if (show.focus != null) {
+    // Where the followed hero spent the laning phase: brighter where they stood longer.
+    const cells = pb.lanes.get(show.focus) ?? []
+    const max = Math.max(1, ...cells.map(c => c.n))
+    const c = sideColor(show.focus < 128 ? 'Radiant' : 'Dire')
+    svg += cells.map(p => `<rect x="${mx(p.x)}" y="${my(p.y + 1)}" width="2.4" height="2.4" fill="${c}" fill-opacity="${(0.15 + (0.65 * p.n) / max).toFixed(2)}"/>`).join('')
+  }
   if (show.buildings) {
     for (const b of f.buildings) {
-      if (!show[b.team]) continue
+      if (!sideShown(show, b.team)) continue
       const c = sideColor(b.team)
       svg += b.up ? icon(b.kind, mx(b.at[0]), my(b.at[1]), c, '#20253a') : icon(b.kind, mx(b.at[0]), my(b.at[1]), 'none', c, ' opacity="0.35"')
     }
   }
   for (const w of f.wards) {
-    if (!show[w.side] || !show[w.kind]) continue
+    if (!sideShown(show, w.side) || !show[w.kind] || !mine(w)) continue
     svg += icon(w.kind, mx(w.x), my(w.y), w.kind === 'obs' ? C.yellow : C.accent, sideColor(w.side))
   }
   if (show.deaths) {
     for (const d of f.deathSpots) {
-      if (d.side && !show[d.side]) continue
+      if (!sideShown(show, d.side) || !mine(d)) continue
       svg += icon('death', mx(d.x), my(d.y), sideColor(d.side), '#20253a')
+    }
+  }
+  if (show.heroes) {
+    // Each hero where they were last seen, fading as it gets older.
+    for (const p of f.players) {
+      const side = p.slot < 128 ? 'Radiant' : 'Dire'
+      if (!p.seen || !sideShown(show, side) || !mine(p)) continue
+      const img = vm.heroes.get(p.hero)?.img
+      const fade = (1 - (0.55 * p.seen.ago) / 90).toFixed(2)
+      svg += `<g transform="translate(${mx(p.seen.x)} ${my(p.seen.y)})" opacity="${fade}">` +
+        `<circle r="10.5" fill="#20253a" stroke="${sideColor(side)}" stroke-width="2"/>` +
+        (img ? `<image href="${esc(img)}" x="-16" y="-9" width="32" height="18" clip-path="url(#hclip)" preserveAspectRatio="xMidYMid slice"/>` : '') + '</g>'
     }
   }
   return `<svg class="rmap" viewBox="0 0 300 300" role="img" aria-label="The map at this moment">${svg}</svg>`
 }
 
-/** Chips that wrap onto more lines rather than scroll. */
-const wrapRow = inner => `<div class="chiprow wrap">${inner}</div>`
+/** A tile that shows or hides one kind of thing on the map: its icon, its name and how many there are now. */
+const layerTile = (iconHtml, text, count, on, fn) =>
+  `<span class="ltile${on ? ' on' : ''}" ${act(fn)}>${iconHtml}<span class="grow">${esc(text)}</span><span class="mono fg12">${count}</span></span>`
 
-/** A chip with an icon, on while what it names shows on the map. */
-const layerChip = (iconHtml, text, on, fn) => `<span class="chip${on ? ' on' : ''}" ${act(fn)}>${iconHtml}${esc(text)}</span>`
-
-/** The chips that show or hide each side and each kind of thing on the map; your side is "Your team" when you played. */
-function layerChips(m, show) {
+/**
+ * The map's choices: which side, what shows (with how many of each there are at this moment), and a hero to follow,
+ * picked from both teams' portraits. Your side reads "Your team" when you played.
+ */
+function mapFilters(m, f, pb, show) {
   const mine = m.players.find(p => p.id != null && p.id === vm.me)
-  const side = name => (!mine ? name : (name === 'Radiant') === radiant(mine) ? `Your team (${name})` : `Enemies (${name})`)
+  const sideName = side => (!mine ? side : (side === 'Radiant') === radiant(mine) ? 'Your team' : 'Enemies')
   const flip = k => () => { show[k] = !show[k] }
-  const dot = c => `<span class="dot" style="background:${c}"></span>`
-  return wrapRow(layerChip(dot('var(--radiant)'), side('Radiant'), show.Radiant, flip('Radiant')) + layerChip(dot('var(--dire)'), side('Dire'), show.Dire, flip('Dire'))) +
-    wrapRow(
-      layerChip(iconSvg('obs', C.yellow), 'Observer wards', show.obs, flip('obs')) +
-      layerChip(iconSvg('sen', C.accent), 'Sentry wards', show.sen, flip('sen')) +
-      layerChip(iconSvg('tower', C.fg), 'Buildings', show.buildings, flip('buildings')) +
-      layerChip(iconSvg('death', C.fg), 'Deaths in fights', show.deaths, flip('deaths')))
+  const inSide = x => sideShown(show, x.side ?? x.team) && (show.focus == null || x.slot == null || x.slot === show.focus)
+  const count = { obs: 0, sen: 0 }
+  for (const w of f.wards) if (inSide(w)) count[w.kind]++
+  const heroes = f.players.filter(p => p.seen && sideShown(show, p.slot < 128 ? 'Radiant' : 'Dire') && (show.focus == null || p.slot === show.focus)).length
+  const standing = f.buildings.filter(b => b.up && sideShown(show, b.team)).length
+  const deaths = f.deathSpots.filter(inSide).length
+  let out = label('Map', 'pt6')
+  out += chipRow(null, chip('Both teams', show.side === 'both', () => { show.side = 'both' }) +
+    chip(sideName('Radiant'), show.side === 'Radiant', () => { show.side = 'Radiant' }) + chip(sideName('Dire'), show.side === 'Dire', () => { show.side = 'Dire' }))
+  out += `<div class="lgrid">` +
+    layerTile(`<span class="hdot"></span>`, 'Heroes last seen', heroes, show.heroes, flip('heroes')) +
+    layerTile(iconSvg('obs', C.yellow), 'Observer wards', count.obs, show.obs, flip('obs')) +
+    layerTile(iconSvg('sen', C.accent), 'Sentry wards', count.sen, show.sen, flip('sen')) +
+    layerTile(iconSvg('tower', C.fg), 'Buildings standing', standing, show.buildings, flip('buildings')) +
+    layerTile(iconSvg('death', C.fg), 'Deaths in fights', deaths, show.deaths, flip('deaths')) + '</div>'
+  // Following a hero: tap a portrait, tap it again to see everyone.
+  out += `<div class="row">${label('Follow a hero', 'grow')}${show.focus != null ? link('Everyone', () => { show.focus = null }) : ''}</div>`
+  for (const side of ['Radiant', 'Dire']) {
+    out += `<div class="row gap6 follow">${f.players.filter(p => (side === 'Radiant') === (p.slot < 128)).map(p =>
+      `<span class="fhero${show.focus === p.slot ? ' on' : ''}${show.focus != null && show.focus !== p.slot ? ' off' : ''}" style="border-color:${sideColor(side)}" ${act(() => { show.focus = show.focus === p.slot ? null : p.slot })}>${heroImg(p.hero, 54)}</span>`).join('')}</div>`
+  }
+  if (show.focus != null) {
+    const p = f.players.find(x => x.slot === show.focus)
+    const where = !p.seen ? 'Not seen in the last 90 s'
+      : p.seen.how === 'ward' ? `Last seen ${p.seen.ago} s ago, placing a ward` : `Last seen ${p.seen.ago} s ago, dying in a fight`
+    out += muted(`${heroName(p.hero)}: ${where}`, 12) +
+      muted("The shading is where they spent the laning phase, brighter where they stood longer. Their wards and deaths show on their own.", 11)
+  }
+  out += muted("OpenDota doesn't record where heroes walked: a hero shows where they were last seen, placing a ward or dying in a fight, for 90 seconds, fading as it gets older. Towers, barracks and Ancients fade once destroyed; wards are ringed in their side's colour.", 11)
+  return card(out, 'col gap8')
 }
 
 /**
@@ -915,9 +965,8 @@ function replayView(m, s) {
     })}<span class="grow"></span>${[10, 30, 60].map(x => chip(`${x}×`, s.speed === x, () => { s.speed = x })).join('')}</div>`,
     'col gap8 replay-bar')
   s.layers ??= { ...LAYERS }
-  out += replayMap(f, s.layers)
-  out += layerChips(m, s.layers)
-  out += muted("Tap to show or hide. Towers, barracks and Ancients fade once destroyed; wards are ringed in their side's colour, and a skull marks where a hero died in a fight. OpenDota doesn't record where heroes walked, so heroes aren't on the map.", 11)
+  out += replayMap(f, pb, s.layers)
+  out += mapFilters(m, f, pb, s.layers)
   for (const side of ['Radiant', 'Dire']) {
     const rows = f.players.filter(p => (side === 'Radiant') === (p.slot < 128)).map(p => {
       const status = p.dead ? `<span class="fg12" style="color:${C.red}">${p.respawn != null ? `dead · back in ${p.respawn}s` : 'dead'}</span>` : ''
@@ -936,7 +985,7 @@ function replayView(m, s) {
 }
 
 /** One player on the scoreboard: hero, name, rank in the analysis, K/D/A, farm, then items and what opens under them. */
-function playerRow(p, r, s) {
+function playerRow(m, p, r, s) {
   const mine = p.id != null && p.id === vm.me
   const friendChip = p.id != null && !mine ? chip(vm.isSaved(p.id) ? '★' : '+ friend', vm.isSaved(p.id), () => vm.toggleSaved(p.id, p.name)) : ''
   const nameLine = `<div class="row gap6"><span class="strong ellipsis"${p.id == null ? ` style="color:${C.muted}"` : ''}>${esc(playerName(p))}</span>${r ? gradeBadge(r.grade) : ''}</div>`
@@ -951,11 +1000,44 @@ function playerRow(p, r, s) {
   if (p.purchases.length) subs.push(`<span class="sublink" ${act(() => { s.opened = s.opened === p.slot ? null : p.slot })}>${s.opened === p.slot ? 'Hide purchases' : `Purchases (${p.purchases.length}) ›`}</span>`)
   if (p.benchmarks.length) subs.push(`<span class="sublink" ${act(() => { s.benched = s.benched === p.slot ? null : p.slot })}>${s.benched === p.slot ? 'Hide benchmarks' : 'Benchmarks ›'}</span>`)
   if (subs.length || friendChip) row += `<div class="row">${subs.join('')}<span class="grow"></span>${friendChip}</div>`
+  row += timeBar(m, p, s)
   if (s.benched === p.slot) row += benchList(p.benchmarks)
   if (s.opened === p.slot) {
     row += `<div class="flow pad6">${p.purchases.map(b => `<div class="col center">${itemIcon(vm.itemsByKey.get(b.key)?.id ?? 0, 34)}<span class="mono muted fg10">${M.clock(b.time)}</span></div>`).join('')}</div>`
   }
   return `<div class="col player${mine ? ' me' : ''}">${row}</div>`
+}
+
+/**
+ * A bar under a player on the scoreboard, at the end of the game at first, to drag to any moment: then it shows what
+ * they had by then (kills, deaths, last hits, denies, net worth, gold and XP per minute, damage, healing, wards,
+ * smokes, runes, buybacks and big items), and whether they were dead. Only for games OpenDota has analysed.
+ */
+function timeBar(m, p, s) {
+  const raw = m.raw?.players?.find(x => x.player_slot === p.slot)
+  s.at ??= {}
+  const t = s.at[p.slot] ?? m.duration
+  const d = playerAt(raw, t, m.duration, key => vm.itemsByKey.get(key)?.cost ?? 0)
+  if (!d) return ''
+  let out = `<div class="row gap8 tbar"><input type="range" min="0" max="${m.duration}" step="10" value="${Math.min(t, m.duration)}" aria-label="Time in the game" data-in="${on(v => { s.at[p.slot] = +v >= m.duration - 5 ? m.duration : +v })}">` +
+    `<span class="mono fg12 w52 tr">${M.clock(Math.min(t, m.duration))}</span></div>`
+  if (d.end) return out + muted(`Drag to see ${heroName(p.hero)} at any moment of the game.`, 11)
+  const n = v => (v == null ? '–' : short(v))
+  const cell = (lbl, v) => `<div class="tcell"><span class="muted fg11">${esc(lbl)}</span><span class="mono fg13">${esc(v)}</span></div>`
+  out += `<div class="col gap6 tpanel">` +
+    `<div class="row gap8"><span class="strong fg13 grow">${esc(`At ${M.clock(t)}`)}</span>` +
+    (d.dead != null ? `<span class="fg12" style="color:${C.red}">${esc(`dead · back in ${d.dead}s`)}</span>` : '') +
+    link('End', () => { s.at[p.slot] = m.duration }, 'fg13') + '</div>' +
+    `<div class="tgrid">` +
+    cell('K/D', `${d.kills}/${d.deaths}`) + cell('Last hits', `${d.lastHits ?? '–'}/${d.denies ?? '–'}`) + cell('Net worth', n(d.netWorth)) +
+    cell('GPM', d.gpm ?? '–') + cell('XPM', d.xpm ?? '–') + cell('XP', n(d.xp)) +
+    cell('Hero damage', n(d.heroDamage)) + cell('Tower damage', n(d.towerDamage)) + cell('Healing', n(d.healing)) +
+    cell('Wards', `${d.observers}/${d.sentries}`) + cell('Smokes', d.smokes) + cell('Runes', d.runes) +
+    (d.buybacks ? cell('Buybacks', d.buybacks) : '') + '</div>' +
+    (d.items.length ? `<div class="flow gap3">${d.items.map(k => itemIcon(vm.itemsByKey.get(k)?.id ?? 0, 30)).join('')}</div>` : muted('No items of 1000 gold or more yet.', 11)) +
+    muted('Last hits, net worth, GPM, XP and damage are as of the last whole minute. Wards are observers/sentries placed; items are the ones of 1000 gold or more bought so far. Assists are only known for the whole game.', 11) +
+    '</div>'
+  return out
 }
 
 /** The written analysis: how the game went, who did best and worst and why, you, then all ten from best to worst. */
