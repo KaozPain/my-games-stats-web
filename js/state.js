@@ -925,6 +925,26 @@ export const vm = {
   swapDraft() {
     if (this.draftEnemies.length > 4) return
     ;[this.draftEnemies, this.draftAllies] = [this.draftAllies, this.draftEnemies]
+    this.draftNote = null
+    changed()
+  },
+
+  /** Why the last hero dragged onto a team didn't go: that team was full. */
+  draftNote: null,
+
+  /** Moves a hero of the draft onto the other team, `to` 'enemies' or 'allies', when it has room (5 enemies, 4 allies). */
+  moveDraftHero(h, to) {
+    const enemies = to === 'enemies'
+    if ((enemies ? this.draftEnemies : this.draftAllies).includes(h)) return
+    if ((enemies ? this.draftEnemies.length >= 5 : this.draftAllies.length >= 4)) {
+      this.draftNote = enemies ? 'The enemy team is full: take a hero off it first.' : 'Your team is full: take a hero off it first.'
+    } else {
+      this.draftEnemies = this.draftEnemies.filter(x => x !== h)
+      this.draftAllies = this.draftAllies.filter(x => x !== h)
+      if (enemies) this.draftEnemies = [...this.draftEnemies, h]
+      else this.draftAllies = [...this.draftAllies, h]
+      this.draftNote = null
+    }
     changed()
   },
 

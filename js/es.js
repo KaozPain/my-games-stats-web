@@ -811,6 +811,12 @@ export const ES = {
   'Runes': 'Runas',
   'No items of 1000 gold or more yet.': 'Aún no hay objetos de 1000 de oro o más.',
   'Last hits, net worth, GPM, XP and damage are as of the last whole minute. Wards are observers/sentries placed; items are the ones of 1000 gold or more bought so far. Assists are only known for the whole game.': 'Últimos golpes, patrimonio, GPM, XP y daño son los del último minuto completo. Guardianes son observadores/centinelas colocados; los objetos son los de 1000 de oro o más comprados hasta ese momento. Las asistencias solo se conocen de la partida entera.',
+
+  // ----- moving heroes between teams -----
+  'The enemy team is full: take a hero off it first.': 'El equipo enemigo está completo: quita antes a un héroe.',
+  'Your team is full: take a hero off it first.': 'Tu equipo está completo: quita antes a un héroe.',
+  'Tap a hero to take it off, or drag it onto the other team.': 'Toca un héroe para quitarlo, o arrástralo al otro equipo.',
+  "Tap a hero to add the items you've seen on them, or drag it onto the other team.": 'Toca un héroe para añadir los objetos que le has visto, o arrástralo al otro equipo.',
 }
 
 /**

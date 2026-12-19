@@ -1295,8 +1295,9 @@ function countersCard(hero) {
 // ----- picking heroes, for combo search and suggestions -----
 
 /** A team's heroes, each removed with a tap, and a chip to add one. */
-function pickSide(heading, heroes, max, picking, onPick, onRemove) {
-  return `<div class="col gap6">${label(heading)}<div class="flow gap8">${heroes.map(h => `<div class="col center click" ${act(() => onRemove(h))}>${heroImg(h, 60)}${muted(`✕ ${heroName(h)}`, 11)}</div>`).join('')}` +
+function pickSide(heading, heroes, max, picking, onPick, onRemove, onDrop = null) {
+  const drop = onDrop ? ` data-drop="${on(onDrop)}"` : ''
+  return `<div class="col gap6 pad4"${drop}>${label(heading)}<div class="flow gap8">${heroes.map(h => `<div class="col center click"${onDrop ? ` data-drag="${h}"` : ''} ${act(() => onRemove(h))}>${heroImg(h, 60)}${muted(`✕ ${heroName(h)}`, 11)}</div>`).join('')}` +
     (heroes.length < max ? chip(picking ? 'Picking…' : '+ Add hero', picking, onPick) : '') + '</div></div>'
 }
 
@@ -1313,7 +1314,14 @@ function heroPicker(s, taken, onPick) {
 function comboSearchScreen() {
   const s = st('combo', { a: [], b: [], picking: 0, query: '' })
   const side = (heading, key, which) => pickSide(heading, s[key], 5, s.picking === which,
-    () => { s.picking = s.picking === which ? 0 : which; s.query = '' }, h => { s[key] = s[key].filter(x => x !== h) })
+    () => { s.picking = s.picking === which ? 0 : which; s.query = '' }, h => { s[key] = s[key].filter(x => x !== h) },
+    // Dragged here from the other side, when this one has room.
+    h => {
+      const other = key === 'a' ? 'b' : 'a'
+      if (s[key].length >= 5 || !s[other].includes(h)) return
+      s[other] = s[other].filter(x => x !== h)
+      s[key] = [...s[key], h]
+    })
   let out = muted("Pick up to 5 heroes for each side. It finds recent public games with all of side A's heroes on one team and all of side B's on the other, and who won.") +
     side('Side A', 'a', 1) + side('Side B', 'b', 2)
   if (s.picking !== 0) {
@@ -1358,13 +1366,14 @@ function draftScreen() {
   const pick = which => () => { s.picking = s.picking === which ? 0 : which; s.query = '' }
 
   let out = muted('Add the heroes already picked. Suggestions counter the enemy heroes and do well with your team\'s, from recent public games.')
-  out += pickSide('Enemy team', enemies, 5, s.picking === 1, pick(1), h => { vm.draftEnemies = vm.draftEnemies.filter(x => x !== h) })
+  out += pickSide('Enemy team', enemies, 5, s.picking === 1, pick(1), h => { vm.draftEnemies = vm.draftEnemies.filter(x => x !== h) }, h => vm.moveDraftHero(h, 'enemies'))
   // Swapping puts you on the other team: its heroes become yours, and yours the enemy's.
   if (picked.length && s.picking === 0) {
     out += enemies.length <= 4 ? link('⇅ Swap teams', () => vm.swapDraft()) : muted("⇅ Swap teams: the enemy team is full, so there's no pick left for you there.", 12)
   }
-  out += pickSide('Your team (not counting you)', allies, 4, s.picking === 2, pick(2), h => { vm.draftAllies = vm.draftAllies.filter(x => x !== h) })
-  if (picked.length && s.picking === 0) out += link('Clear all', () => { vm.draftEnemies = []; vm.draftAllies = [] })
+  out += pickSide('Your team (not counting you)', allies, 4, s.picking === 2, pick(2), h => { vm.draftAllies = vm.draftAllies.filter(x => x !== h) }, h => vm.moveDraftHero(h, 'allies'))
+  if (vm.draftNote) out += `<div class="fg13" style="color:${C.yellow}">${esc(vm.draftNote)}</div>`
+  if (picked.length && s.picking === 0) out += muted('Tap a hero to take it off, or drag it onto the other team.', 12) + link('Clear all', () => { vm.draftEnemies = []; vm.draftAllies = []; vm.draftNote = null })
   if (s.picking !== 0) {
     out += heroPicker(s, picked, h => {
       if (s.picking === 1 && vm.draftEnemies.length < 5) vm.draftEnemies = [...vm.draftEnemies, h]
@@ -1419,9 +1428,9 @@ function itemsScreen() {
   })
   const pickChip = (which, text) => chip(s.picking === which ? 'Picking…' : text, s.picking === which, () => { s.picking = s.picking === which ? 0 : which; s.query = ''; s.selected = null })
 
-  const side = (heading, heroes, max, which) => `<div class="col gap6">${label(heading)}<div class="flow gap8">${heroes.map(h => {
+  const side = (heading, heroes, max, which) => `<div class="col gap6 pad4" data-drop="${on(h => vm.moveDraftHero(h, which === 1 ? 'enemies' : 'allies'))}">${label(heading)}<div class="flow gap8">${heroes.map(h => {
     const its = vm.draftItems.get(h) ?? []
-    return `<div class="pickhero click${open === h ? ' on' : ''}" ${act(() => { s.selected = open === h ? null : h; s.picking = 0; s.query = '' })}>${heroImg(h, 60)}` +
+    return `<div class="pickhero click${open === h ? ' on' : ''}" data-drag="${h}" ${act(() => { s.selected = open === h ? null : h; s.picking = 0; s.query = '' })}>${heroImg(h, 60)}` +
       `<div class="muted fg11 ellipsis">${esc(heroName(h))}</div>${its.length ? `<div class="flow gap1">${its.map(i => itemIcon(i, 18)).join('')}</div>` : ''}</div>`
   }).join('')}${heroes.length < max ? pickChip(which, '+ Add hero') : ''}</div></div>`
 
@@ -1429,7 +1438,13 @@ function itemsScreen() {
   out += card(`<div class="col gap6">${label('Your hero')}<div class="row gap12">${hero ? `${heroImg(hero.id, 72)}<div class="grow">${strong(hero.name)}${muted(posName(pos), 12)}</div>` : '<div class="grow"></div>'}` +
     `${pickChip(3, hero ? 'Change' : '+ Pick your hero')}</div></div>`, 'col')
   out += side('Enemy team', enemies, 5, 1)
+  // Swapping puts you on the other team: its heroes become yours, and yours the enemy's.
+  if (enemies.length + allies.length > 0 && s.picking === 0) {
+    out += enemies.length <= 4 ? link('⇅ Swap teams', () => vm.swapDraft()) : muted("⇅ Swap teams: the enemy team is full, so there's no pick left for you there.", 12)
+  }
   out += side('Your team (not counting you)', allies, 4, 2)
+  if (vm.draftNote) out += `<div class="fg13" style="color:${C.yellow}">${esc(vm.draftNote)}</div>`
+  if (enemies.length + allies.length > 0 && s.picking === 0 && open == null) out += muted("Tap a hero to add the items you've seen on them, or drag it onto the other team.", 12)
 
   if (open != null) {
     const its = vm.draftItems.get(open) ?? []

@@ -113,7 +113,63 @@ function draw() {
   if (vm.loaded) runEffects()
 }
 
+// Dragging a hero onto another team: press on one (data-drag, its ID), move a little, and let go over a team
+// (data-drop, the handler that takes it). A copy follows the finger; the team under it lights up. Fingers work too, as
+// it's done with pointer events, not the browser's own drag and drop, which phones don't do.
+let drag = null
+let dragged = false
+
+function endDrag() {
+  if (!drag) return
+  drag.ghost?.remove()
+  drag.el.classList.remove('dragging')
+  for (const z of root.querySelectorAll('.drop-on')) z.classList.remove('drop-on')
+  drag = null
+}
+
+const zoneAt = (x, y) => document.elementFromPoint(x, y)?.closest('[data-drop]') ?? null
+
+root.addEventListener('pointerdown', e => {
+  const el = e.target.closest('[data-drag]')
+  if (!el || e.button > 0) return
+  drag = { el, id: +el.dataset.drag, from: el.closest('[data-drop]'), x: e.clientX, y: e.clientY, ghost: null }
+})
+
+addEventListener('pointermove', e => {
+  if (!drag) return
+  if (!drag.ghost) {
+    if (Math.hypot(e.clientX - drag.x, e.clientY - drag.y) < 8) return
+    drag.ghost = drag.el.cloneNode(true)
+    drag.ghost.classList.add('drag-ghost')
+    drag.ghost.removeAttribute('data-on')
+    document.body.append(drag.ghost)
+    drag.el.classList.add('dragging')
+  }
+  drag.ghost.style.left = `${e.clientX}px`
+  drag.ghost.style.top = `${e.clientY}px`
+  const zone = zoneAt(e.clientX, e.clientY)
+  for (const z of root.querySelectorAll('[data-drop]')) z.classList.toggle('drop-on', z === zone && z !== drag.from)
+})
+
+addEventListener('pointerup', e => {
+  if (!drag) return
+  if (drag.ghost) {
+    const zone = zoneAt(e.clientX, e.clientY)
+    if (zone && zone !== drag.from) handler(+zone.dataset.drop)?.(drag.id)
+    // The tap that ends a drag isn't a tap on the hero.
+    dragged = true
+    setTimeout(() => { dragged = false }, 0)
+    endDrag()
+    render()
+  } else {
+    drag = null
+  }
+})
+
+addEventListener('pointercancel', endDrag)
+
 root.addEventListener('click', e => {
+  if (dragged) return
   if (e.target.closest('[data-back]')) return back()
   if (e.target.closest('[data-gear]')) return go('settings')
   const el = e.target.closest('[data-on]')
